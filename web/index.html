@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TasteLab</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="wordmark">TasteLab</span>
+      <span class="divider" aria-hidden="true">/</span>
+      <div class="round-heading">
+        <h1 id="round-title" class="round-title">Waiting for round…</h1>
+        <span id="rated-counter" class="rated-counter" hidden>0/0 rated</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="viewport-toggle" class="btn btn-ghost" type="button" title="Toggle Full / Narrow (520px) viewport">
+        Viewport: Full
+      </button>
+      <button id="theme-toggle" class="btn btn-ghost" type="button" title="Toggle Light / Dark theme">
+        Theme: Light
+      </button>
+      <button id="profile-btn" class="btn btn-ghost" type="button">
+        Taste Profile
+      </button>
+      <button id="header-submit-btn" class="btn btn-primary" type="button" hidden>
+        Review &amp; Submit
+      </button>
+    </div>
+  </header>
+
+  <main id="main-root" class="main-root">
+    <section id="empty-state" class="empty-state">
+      <p class="empty-title">No active round yet</p>
+      <p class="empty-sub">Keep this tab open. When your coding agent calls <code>create_round</code>, sketches appear here automatically.</p>
+    </section>
+
+    <section id="round-view" class="round-view" hidden>
+      <div class="goal-bar">
+        <span class="goal-label">Goal</span>
+        <p id="round-goal" class="goal-text"></p>
+      </div>
+
+      <nav id="item-strip" class="item-strip" aria-label="Round items"></nav>
+
+      <div id="item-stage" class="item-stage">
+        <div class="item-meta">
+          <div class="item-meta-top">
+            <span id="item-category" class="item-category" hidden></span>
+            <span id="item-kind-badge" class="item-kind-badge"></span>
+            <button id="replay-btn" class="btn btn-xs btn-ghost" type="button" hidden>Replay</button>
+          </div>
+          <h2 id="item-title" class="item-title"></h2>
+          <p id="item-question" class="item-question"></p>
+        </div>
+
+        <div id="stage-viewport" class="stage-viewport">
+          <div id="render-container" class="render-container"></div>
+        </div>
+
+        <div id="live-diffs" class="live-diffs" hidden></div>
+
+        <div class="feedback-panel">
+          <div class="feedback-row">
+            <div class="verdict-group" role="group" aria-label="Verdict">
+              <button type="button" class="btn verdict-btn" data-verdict="accept">
+                <span class="dot dot-accept"></span> Accept <kbd>A</kbd>
+              </button>
+              <button type="button" class="btn verdict-btn" data-verdict="maybe">
+                <span class="dot dot-maybe"></span> Maybe <kbd>M</kbd>
+              </button>
+              <button type="button" class="btn verdict-btn" data-verdict="reject">
+                <span class="dot dot-reject"></span> Reject <kbd>R</kbd>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <button id="prev-btn" type="button" class="btn btn-ghost">← Previous</button>
+              <button id="next-btn" type="button" class="btn btn-ghost">Next →</button>
+            </div>
+          </div>
+
+          <div id="tag-bar" class="tag-bar" role="group" aria-label="Quick tags"></div>
+
+          <div class="note-row">
+            <label for="item-note" class="sr-only">Notes for this item</label>
+            <textarea
+              id="item-note"
+              class="note-input"
+              rows="2"
+              placeholder="Short note for the agent (what works, what to change)…"
+            ></textarea>
+            <span id="save-indicator" class="save-indicator">Saved</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="summary-stage" class="summary-stage" hidden>
+        <div id="submitted-banner" class="submitted-banner" hidden>
+          <div>
+            <strong>Sent to agent</strong> — keep this tab open for the next round.
+          </div>
+          <button id="copy-summary-btn" type="button" class="btn btn-ghost">Copy summary</button>
+        </div>
+
+        <div class="summary-header">
+          <h2>Round Summary</h2>
+          <p class="summary-sub">Review your ratings, inline copy edits, and notes before unblocking the agent.</p>
+        </div>
+
+        <div id="summary-list" class="summary-list"></div>
+
+        <div class="overall-note-box">
+          <label for="overall-note" class="field-label">Overall direction &amp; synthesis note (optional)</label>
+          <textarea
+            id="overall-note"
+            class="note-input"
+            rows="3"
+            placeholder="e.g. Combine item 2's card density with item 4's button copy…"
+          ></textarea>
+        </div>
+
+        <div class="summary-actions">
+          <button id="summary-copy-btn" type="button" class="btn btn-ghost">Copy summary</button>
+          <button id="submit-round-btn" type="button" class="btn btn-primary">Submit to agent</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="profile-drawer" class="profile-drawer" aria-label="Taste Profile" hidden>
+    <div class="drawer-header">
+      <h2>Taste Profile</h2>
+      <button id="drawer-close-btn" type="button" class="btn btn-ghost">Close</button>
+    </div>
+    <div class="drawer-tabs" role="tablist">
+      <button type="button" class="drawer-tab active" data-scope="project" role="tab">
+        Project (<code>.tastelab/taste.md</code>)
+      </button>
+      <button type="button" class="drawer-tab" data-scope="user" role="tab">
+        Personal (<code>~/.config/tastelab/taste.md</code>)
+      </button>
+    </div>
+    <div class="drawer-body">
+      <p id="profile-path" class="profile-path"></p>
+      <textarea
+        id="profile-editor"
+        class="profile-editor"
+        spellcheck="false"
+        placeholder="# Taste rules in Markdown…"
+      ></textarea>
+    </div>
+    <div class="drawer-footer">
+      <span id="profile-status" class="save-indicator"></span>
+      <button id="profile-save-btn" type="button" class="btn btn-primary">Save taste.md</button>
+    </div>
+  </aside>
+
+  <script src="/app.js"></script>
+</body>
+</html>
