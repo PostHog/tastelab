@@ -130,6 +130,47 @@ tastelab serve --port 4179
 
 The web interface runs at `http://127.0.0.1:4179`. The Streamable HTTP MCP endpoint runs at `http://127.0.0.1:4179/mcp`. Point any Streamable HTTP MCP client to that URL.
 
+## Build UIs with TasteLab
+
+### Workflow
+
+1. Ask your coding agent to open a TasteLab round before it writes framework code.
+2. Review each item in your browser. Rate sketches with `A` (Accept), `M` (Maybe), or `R` (Reject), click text to edit copy inline, answer calibration questions, or draw on a sketch canvas.
+3. Open **Summary & Submit**, choose an overall direction, and click **Submit to agent**.
+4. Let the agent run another round if you selected **Wrong direction — rethink from scratch**, or implement the winning direction in your repository.
+
+### Prompt examples
+
+**Explore a new page or onboarding flow**
+
+```text
+Use TasteLab before editing any code. I need an onboarding flow for new workspaces. Start with 2 calibration questions (references and information density) plus 3 structurally different layout directions, not small variations of one card.
+```
+
+**Sketch a layout yourself**
+
+```text
+Before you generate UI variants, open a TasteLab round with a sketch canvas so I can draw the layout I picture for the settings page. Ask 1 question about tone too.
+```
+
+**Compare component states or animations**
+
+```text
+Use TasteLab to show 4 animation options for the command palette entrance and 1 side-by-side pair comparing compact vs spacious result rows. Wait for my feedback, then build the winner in React.
+```
+
+**Tighten UI copy**
+
+```text
+Open a TasteLab round for the empty state on the billing page. Include 3 copy variants (direct, technical, friendly) and 2 UI sketches with data-copy-slot attributes so I can edit the headline and button text inline.
+```
+
+**Escape a bad direction**
+
+```text
+None of the last round felt right. Open a short TasteLab round with a text question for product references, a sketch canvas, and 2 concepts that drop the wizard layout completely.
+```
+
 ## MCP tools
 
 TasteLab exposes two MCP tools:
