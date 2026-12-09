@@ -4,10 +4,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    FeedbackStatus, ProfileData, ProfileScope, Round, RoundFeedback, RoundItemInput, SketchKind,
+    FeedbackStatus, QuestionResponseKind, Round, RoundFeedback, RoundItemInput, SketchKind,
 };
 
 #[derive(Clone, Debug)]
@@ -40,14 +41,6 @@ impl Storage {
         &self.user_config_dir
     }
 
-    pub fn user_taste_path(&self) -> PathBuf {
-        self.user_config_dir.join("taste.md")
-    }
-
-    pub fn project_taste_path(&self, project_dir: &Path) -> PathBuf {
-        project_dir.join(".tastelab").join("taste.md")
-    }
-
     pub fn project_hash(project_dir: &Path) -> String {
         let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
         let mut hasher = Sha256::new();
@@ -64,6 +57,37 @@ impl Storage {
             .join("state")
             .join(hash)
             .join(format!("{round_id}.feedback.json")))
+    }
+
+    pub fn drawing_path(
+        &self,
+        project_dir: &Path,
+        round_id: &str,
+        item_id: &str,
+    ) -> Result<PathBuf, String> {
+        validate_safe_id(round_id)?;
+        validate_safe_id(item_id)?;
+        let hash = Self::project_hash(project_dir);
+        Ok(self
+            .user_config_dir
+            .join("state")
+            .join(hash)
+            .join(format!("{round_id}.{item_id}.png")))
+    }
+
+    pub fn load_drawing(
+        &self,
+        project_dir: &Path,
+        round_id: &str,
+        item_id: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let path = self.drawing_path(project_dir, round_id, item_id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        fs::read(&path)
+            .map(Some)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))
     }
 
     pub fn round_dir(&self, project_dir: &Path, round_id: &str) -> Result<PathBuf, String> {
@@ -97,7 +121,7 @@ impl Storage {
                         })?;
                     }
                 }
-                SketchKind::Copy | SketchKind::Url => {}
+                SketchKind::Copy | SketchKind::Url | SketchKind::Question => {}
             }
         }
 
@@ -184,6 +208,7 @@ impl Storage {
             return self.feedback_path(project_dir, &feedback.round_id);
         }
         feedback.submitted_at.clear();
+        self.persist_item_drawings(project_dir, &mut feedback)?;
         self.write_feedback_file(project_dir, &feedback)
     }
 
@@ -195,8 +220,62 @@ impl Storage {
         if feedback.submitted_at.trim().is_empty() {
             feedback.submitted_at = now_iso8601_utc();
         }
+        self.persist_item_drawings(project_dir, &mut feedback)?;
         self.write_feedback_file(project_dir, &feedback)?;
         Ok(feedback)
+    }
+
+    fn persist_item_drawings(
+        &self,
+        project_dir: &Path,
+        feedback: &mut RoundFeedback,
+    ) -> Result<(), String> {
+        const MAX_PNG_BYTES: usize = 5 * 1024 * 1024;
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+        for item in &mut feedback.items {
+            let Some(data_url) = item.sketch_data_url.take() else {
+                continue;
+            };
+            let trimmed = data_url.trim();
+            if trimmed.is_empty() {
+                let path = self.drawing_path(project_dir, &feedback.round_id, &item.item_id)?;
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
+                item.sketch_image_path = None;
+                continue;
+            }
+            let b64 = trimmed
+                .strip_prefix("data:image/png;base64,")
+                .ok_or_else(|| {
+                    format!(
+                        "item '{}' sketch_data_url must start with 'data:image/png;base64,'",
+                        item.item_id
+                    )
+                })?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("item '{}' invalid base64 PNG: {e}", item.item_id))?;
+            if bytes.len() > MAX_PNG_BYTES {
+                return Err(format!(
+                    "item '{}' sketch PNG exceeds 5 MiB limit",
+                    item.item_id
+                ));
+            }
+            if bytes.len() < PNG_MAGIC.len() || &bytes[..8] != PNG_MAGIC {
+                return Err(format!("item '{}' sketch data is not a valid PNG", item.item_id));
+            }
+            let path = self.drawing_path(project_dir, &feedback.round_id, &item.item_id)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            fs::write(&path, &bytes)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            item.sketch_image_path = Some(path.to_string_lossy().into_owned());
+        }
+        Ok(())
     }
 
     fn write_feedback_file(
@@ -237,69 +316,7 @@ impl Storage {
         Ok(Some((status, fb)))
     }
 
-    pub fn read_profiles(&self, project_dir: &Path) -> Result<ProfileData, String> {
-        let user_path = self.user_taste_path();
-        let project_path = self.project_taste_path(project_dir);
-        let user_content = if user_path.exists() {
-            fs::read_to_string(&user_path)
-                .map_err(|e| format!("failed to read {}: {e}", user_path.display()))?
-        } else {
-            String::new()
-        };
-        let project_content = if project_path.exists() {
-            fs::read_to_string(&project_path)
-                .map_err(|e| format!("failed to read {}: {e}", project_path.display()))?
-        } else {
-            String::new()
-        };
-        Ok(ProfileData {
-            user_path: user_path.to_string_lossy().into_owned(),
-            user_content,
-            project_path: project_path.to_string_lossy().into_owned(),
-            project_content,
-        })
-    }
-
-    pub fn update_profile(
-        &self,
-        scope: ProfileScope,
-        project_dir: &Path,
-        content: Option<String>,
-        append_rules: Option<Vec<String>>,
-    ) -> Result<(PathBuf, String), String> {
-        if content.is_none() && append_rules.is_none() {
-            return Err("either 'content' or 'append_rules' must be provided".into());
-        }
-        let target = match scope {
-            ProfileScope::User => self.user_taste_path(),
-            ProfileScope::Project => self.project_taste_path(project_dir),
-        };
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-        }
-
-        let mut updated = match content {
-            Some(c) => c,
-            None if target.exists() => fs::read_to_string(&target)
-                .map_err(|e| format!("failed to read {}: {e}", target.display()))?,
-            None => default_taste_header(scope),
-        };
-
-        if let Some(rules) = append_rules {
-            updated = append_deduped_bullets(&updated, &rules);
-        }
-
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-
-        fs::write(&target, &updated)
-            .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
-        Ok((target, updated))
-    }
-
-    pub fn init_project(&self, project_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    pub fn init_project(&self, project_dir: &Path) -> Result<PathBuf, String> {
         let dir = project_dir.join(".tastelab");
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
@@ -310,14 +327,8 @@ impl Storage {
                 .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
         }
 
-        let taste_path = dir.join("taste.md");
-        if !taste_path.exists() {
-            fs::write(&taste_path, STARTER_PROJECT_TASTE_MD)
-                .map_err(|e| format!("failed to write {}: {e}", taste_path.display()))?;
-        }
-
         ensure_rounds_gitignore(project_dir);
-        Ok((toml_path, taste_path))
+        Ok(toml_path)
     }
 }
 
@@ -326,47 +337,6 @@ fn ensure_rounds_gitignore(project_dir: &Path) {
     if !gitignore.exists() {
         let _ = fs::write(&gitignore, "rounds/\n");
     }
-}
-
-fn default_taste_header(scope: ProfileScope) -> String {
-    match scope {
-        ProfileScope::User => "# Personal Taste Profile\n".into(),
-        ProfileScope::Project => "# Project Taste Profile\n".into(),
-    }
-}
-
-fn normalize_rule(line: &str) -> &str {
-    let trimmed = line.trim();
-    trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .map(str::trim)
-        .unwrap_or(trimmed)
-}
-
-pub fn append_deduped_bullets(existing: &str, rules: &[String]) -> String {
-    let mut seen: Vec<String> = existing
-        .lines()
-        .map(normalize_rule)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    let mut out = existing.to_string();
-    for raw_rule in rules {
-        let clean = normalize_rule(raw_rule);
-        if clean.is_empty() || seen.iter().any(|s| s == clean) {
-            continue;
-        }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("- ");
-        out.push_str(clean);
-        out.push('\n');
-        seen.push(clean.to_owned());
-    }
-    out
 }
 
 pub fn validate_safe_id(id: &str) -> Result<(), String> {
@@ -449,6 +419,37 @@ pub fn validate_round_items(items: &[RoundItemInput]) -> Result<(), String> {
                     .ok_or_else(|| format!("item '{}' (url) requires 'url'", item.id))?;
                 validate_localhost_url(url)?;
             }
+            SketchKind::Question => {
+                let resp = item
+                    .response
+                    .as_ref()
+                    .ok_or_else(|| format!("item '{}' (question) requires 'response'", item.id))?;
+                match resp.kind {
+                    QuestionResponseKind::Text | QuestionResponseKind::Sketch => {}
+                    QuestionResponseKind::SingleSelect | QuestionResponseKind::MultiSelect => {
+                        if resp.options.is_empty() {
+                            return Err(format!(
+                                "item '{}' (question/{:?}) requires non-empty 'response.options'",
+                                item.id, resp.kind
+                            ));
+                        }
+                    }
+                    QuestionResponseKind::Spectrum => {
+                        let spec = resp.spectrum.as_ref().ok_or_else(|| {
+                            format!(
+                                "item '{}' (question/spectrum) requires 'response.spectrum'",
+                                item.id
+                            )
+                        })?;
+                        if spec.left_label.trim().is_empty() || spec.right_label.trim().is_empty() {
+                            return Err(format!(
+                                "item '{}' (question/spectrum) requires non-empty left_label and right_label",
+                                item.id
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -511,12 +512,3 @@ border = "#272a34"
 primary = "#f9fafb"
 primary-foreground = "#0b0c0e"
 "##;
-
-const STARTER_PROJECT_TASTE_MD: &str = r#"# Project Taste Profile
-
-## Visual & Layout
-
-## Motion
-
-## Copy & Voice
-"#;

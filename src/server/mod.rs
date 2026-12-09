@@ -12,7 +12,8 @@ use std::{
 
 use axum::{
     Router,
-    routing::{get, post, put},
+    extract::DefaultBodyLimit,
+    routing::{get, post},
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -28,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     mcp::TasteLabMcp,
     storage::Storage,
-    types::{ProfileScope, RoundFeedback},
+    types::RoundFeedback,
 };
 
 #[derive(RustEmbed)]
@@ -40,7 +41,6 @@ pub struct WebAssets;
 pub enum SseEvent {
     RoundCreated { round_id: String, title: String },
     RoundSubmitted { round_id: String },
-    ProfileUpdated { scope: ProfileScope },
 }
 
 impl SseEvent {
@@ -48,7 +48,6 @@ impl SseEvent {
         match self {
             Self::RoundCreated { .. } => "round_created",
             Self::RoundSubmitted { .. } => "round_submitted",
-            Self::ProfileUpdated { .. } => "profile_updated",
         }
     }
 }
@@ -189,15 +188,17 @@ pub fn build_router(state: Arc<AppState>, mount_http_mcp: bool) -> Router {
             get(routes::get_sketch_handler),
         )
         .route(
+            "/api/rounds/{id}/drawings/{item_id}",
+            get(routes::get_drawing_handler),
+        )
+        .route(
             "/api/rounds/{id}/feedback",
-            post(routes::save_feedback_handler),
+            post(routes::save_feedback_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/api/rounds/{id}/submit",
-            post(routes::submit_round_handler),
+            post(routes::submit_round_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
-        .route("/api/profile", get(routes::get_profile_handler))
-        .route("/api/profile/{scope}", put(routes::put_profile_handler))
         .with_state(state.clone());
 
     if mount_http_mcp {

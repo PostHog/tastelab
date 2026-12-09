@@ -4,68 +4,14 @@ use tempfile::TempDir;
 
 use tastelab::{
     config::ProjectConfig,
-    storage::{Storage, validate_localhost_url},
+    storage::{Storage, validate_localhost_url, validate_round_items},
     theme::wrap_sketch_html,
     types::{
-        CopyEditDiff, FeedbackStatus, ItemFeedback, PairInput, ProfileScope, QuickTag, Round,
-        RoundFeedback, RoundItemInput, SketchKind, Verdict,
+        CopyEditDiff, FeedbackStatus, ItemFeedback, PairInput, QuestionOption, QuestionResponse,
+        QuestionResponseKind, QuickTag, Round, RoundDirection, RoundFeedback, RoundItemInput,
+        SketchKind, SpectrumInput, Verdict,
     },
 };
-
-#[test]
-fn taste_profile_read_write_and_deduped_append() {
-    let user_dir = TempDir::new().unwrap();
-    let project_dir = TempDir::new().unwrap();
-    let storage = Storage::with_user_config_dir(user_dir.path());
-
-    let initial = storage.read_profiles(project_dir.path()).unwrap();
-    assert_eq!(initial.user_content, "");
-    assert_eq!(initial.project_content, "");
-
-    let (_, user_md) = storage
-        .update_profile(
-            ProfileScope::User,
-            project_dir.path(),
-            None,
-            Some(vec![
-                "Prefer crisp 1px borders over drop shadows".into(),
-                "- Prefer crisp 1px borders over drop shadows".into(),
-                "Keep animations under 180ms ease-out".into(),
-            ]),
-        )
-        .unwrap();
-
-    assert!(user_md.contains("- Prefer crisp 1px borders over drop shadows\n"));
-    assert_eq!(
-        user_md
-            .matches("Prefer crisp 1px borders over drop shadows")
-            .count(),
-        1
-    );
-    assert!(user_md.contains("- Keep animations under 180ms ease-out\n"));
-
-    let (_, proj_md) = storage
-        .update_profile(
-            ProfileScope::Project,
-            project_dir.path(),
-            Some("# Brand Rules\n- Primary CTA uses sentence case\n".into()),
-            Some(vec![
-                "Primary CTA uses sentence case".into(),
-                "No exclamation marks in empty states".into(),
-            ]),
-        )
-        .unwrap();
-
-    assert_eq!(
-        proj_md.matches("Primary CTA uses sentence case").count(),
-        1
-    );
-    assert!(proj_md.contains("- No exclamation marks in empty states\n"));
-
-    let profiles = storage.read_profiles(project_dir.path()).unwrap();
-    assert_eq!(profiles.user_content, user_md);
-    assert_eq!(profiles.project_content, proj_md);
-}
 
 #[test]
 fn feedback_persistence_and_copy_edit_diff_roundtrip() {
@@ -89,6 +35,7 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
                 pair: None,
                 copy_variants: None,
                 url: None,
+                response: None,
             },
             RoundItemInput {
                 id: "ab-motion".into(),
@@ -105,6 +52,7 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
                 }),
                 copy_variants: None,
                 url: None,
+                response: None,
             },
         ],
     };
@@ -128,6 +76,7 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
     let draft = RoundFeedback {
         round_id: "round-abc123".into(),
         submitted_at: String::new(),
+        direction: Some(RoundDirection::OnTrack),
         overall_note: "Direction 1 wins with sharper headline".into(),
         items: vec![ItemFeedback {
             item_id: "hero-card".into(),
@@ -151,6 +100,11 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
                     after: "Run tastelab".into(),
                 },
             ],
+            selected_options: vec![],
+            spectrum_value: None,
+            answer: String::new(),
+            sketch_image_path: None,
+            sketch_data_url: None,
         }],
     };
 
@@ -256,4 +210,82 @@ fn validates_localhost_urls_strictly() {
     assert!(validate_localhost_url("http://127.0.0.1@evil.com:3000").is_err());
     assert!(validate_localhost_url("http://0.0.0.0:3000").is_err());
     assert!(validate_localhost_url("http://localhost").is_err());
+}
+
+#[test]
+fn validates_question_items() {
+    let base = |response: Option<QuestionResponse>| RoundItemInput {
+        id: "q1".into(),
+        kind: SketchKind::Question,
+        category: Some("Framing".into()),
+        title: "References".into(),
+        question: "What onboarding did you like?".into(),
+        html: None,
+        pair: None,
+        copy_variants: None,
+        url: None,
+        response,
+    };
+
+    assert!(validate_round_items(&[base(None)]).is_err());
+    assert!(
+        validate_round_items(&[base(Some(QuestionResponse {
+            kind: QuestionResponseKind::SingleSelect,
+            context: None,
+            placeholder: None,
+            options: vec![],
+            spectrum: None,
+        }))])
+        .is_err()
+    );
+    assert!(
+        validate_round_items(&[base(Some(QuestionResponse {
+            kind: QuestionResponseKind::Spectrum,
+            context: None,
+            placeholder: None,
+            options: vec![],
+            spectrum: None,
+        }))])
+        .is_err()
+    );
+
+    assert!(
+        validate_round_items(&[
+            base(Some(QuestionResponse {
+                kind: QuestionResponseKind::Text,
+                context: Some("Paste URLs".into()),
+                placeholder: Some("e.g. Linear".into()),
+                options: vec![],
+                spectrum: None,
+            })),
+            RoundItemInput {
+                id: "q2".into(),
+                ..base(Some(QuestionResponse {
+                    kind: QuestionResponseKind::SingleSelect,
+                    context: None,
+                    placeholder: None,
+                    options: vec![QuestionOption {
+                        id: "sandbox".into(),
+                        label: "Live sandbox".into(),
+                        description: None,
+                    }],
+                    spectrum: None,
+                }))
+            },
+            RoundItemInput {
+                id: "q3".into(),
+                ..base(Some(QuestionResponse {
+                    kind: QuestionResponseKind::Spectrum,
+                    context: None,
+                    placeholder: None,
+                    options: vec![],
+                    spectrum: Some(SpectrumInput {
+                        left_label: "Dense".into(),
+                        right_label: "Airy".into(),
+                    }),
+                }))
+            },
+        ])
+        .is_ok()
+    );
 }

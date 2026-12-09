@@ -42,7 +42,7 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
-    /// Scaffold starter .tastelab/tastelab.toml and .tastelab/taste.md
+    /// Scaffold starter .tastelab/tastelab.toml
     Init {
         #[arg(long)]
         project_dir: Option<PathBuf>,
@@ -65,10 +65,8 @@ async fn run() -> Result<(), String> {
         Commands::Init { project_dir } => {
             let target = project_dir.unwrap_or(cwd);
             let storage = Storage::new();
-            let (toml_path, taste_path) = storage.init_project(&target)?;
-            eprintln!("[tastelab] Initialized:");
-            eprintln!("  - {}", toml_path.display());
-            eprintln!("  - {}", taste_path.display());
+            let toml_path = storage.init_project(&target)?;
+            eprintln!("[tastelab] Initialized: {}", toml_path.display());
             Ok(())
         }
         Commands::Mcp {

@@ -29,6 +29,52 @@ pub enum SketchKind {
     Copy,
     Pair,
     Url,
+    Question,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionResponseKind {
+    Text,
+    SingleSelect,
+    MultiSelect,
+    Spectrum,
+    Sketch,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SpectrumInput {
+    pub left_label: String,
+    pub right_label: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct QuestionResponse {
+    pub kind: QuestionResponseKind,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub spectrum: Option<SpectrumInput>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundDirection {
+    OnTrack,
+    Refine,
+    Rethink,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -69,6 +115,8 @@ pub struct RoundItemInput {
     pub copy_variants: Option<Vec<CopyVariant>>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub response: Option<QuestionResponse>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -103,6 +151,16 @@ pub struct ItemFeedback {
     pub note: String,
     #[serde(default)]
     pub copy_edits: Vec<CopyEditDiff>,
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    #[serde(default)]
+    pub spectrum_value: Option<u8>,
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_data_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -111,25 +169,11 @@ pub struct RoundFeedback {
     #[serde(default)]
     pub submitted_at: String,
     #[serde(default)]
+    pub direction: Option<RoundDirection>,
+    #[serde(default)]
     pub overall_note: String,
     #[serde(default)]
     pub items: Vec<ItemFeedback>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileScope {
-    User,
-    Project,
-}
-
-impl ProfileScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Project => "project",
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,12 +189,4 @@ pub enum CreateRoundStatus {
     Submitted,
     TimedOut,
     Cancelled,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
-pub struct ProfileData {
-    pub user_path: String,
-    pub user_content: String,
-    pub project_path: String,
-    pub project_content: String,
 }

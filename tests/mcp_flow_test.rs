@@ -10,11 +10,11 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use tastelab::{
-    mcp::{CreateRoundOutput, GetFeedbackOutput, UpdateTasteProfileOutput},
+    mcp::{CreateRoundOutput, GetFeedbackOutput},
     server::{AppState, bind_loopback, build_router},
     storage::Storage,
     types::{
-        CopyEditDiff, CreateRoundStatus, FeedbackStatus, ItemFeedback, ProfileData, QuickTag,
+        CopyEditDiff, CreateRoundStatus, FeedbackStatus, ItemFeedback, QuickTag, RoundDirection,
         RoundFeedback, Verdict,
     },
 };
@@ -181,6 +181,7 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
     let submitted_payload = RoundFeedback {
         round_id: round_id.clone(),
         submitted_at: String::new(),
+        direction: Some(RoundDirection::OnTrack),
         overall_note: "Use monochrome banner with Direct CTA".into(),
         items: vec![
             ItemFeedback {
@@ -196,6 +197,11 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
                     before: "Supercharge your AI workflow".into(),
                     after: "Calibrate UI before writing code".into(),
                 }],
+                selected_options: vec![],
+                spectrum_value: None,
+                answer: String::new(),
+                sketch_image_path: None,
+                sketch_data_url: None,
             },
             ItemFeedback {
                 item_id: "sketch-copy".into(),
@@ -204,6 +210,11 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
                 tags: vec![],
                 note: String::new(),
                 copy_edits: vec![],
+                selected_options: vec![],
+                spectrum_value: None,
+                answer: String::new(),
+                sketch_image_path: None,
+                sketch_data_url: None,
             },
         ],
     };
@@ -234,41 +245,6 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
         "Calibrate UI before writing code"
     );
     assert_eq!(fb.items[1].preferred_variant.as_deref(), Some("direct"));
-
-    // Also test update_taste_profile + get_taste_profile over MCP
-    let upd_res = mcp_client
-        .call_tool(
-            CallToolRequestParams::new("update_taste_profile").with_arguments(
-                json!({
-                    "scope": "project",
-                    "project_dir": harness.project_dir.path().to_string_lossy(),
-                    "append_rules": ["Never say 'Supercharge' in headlines"]
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .unwrap();
-    let upd: UpdateTasteProfileOutput = extract_tool_json(&upd_res);
-    assert!(upd.updated_content.contains("- Never say 'Supercharge' in headlines"));
-
-    let prof_res = mcp_client
-        .call_tool(
-            CallToolRequestParams::new("get_taste_profile").with_arguments(
-                json!({
-                    "project_dir": harness.project_dir.path().to_string_lossy()
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .unwrap();
-    let prof: ProfileData = extract_tool_json(&prof_res);
-    assert!(prof.project_content.contains("Never say 'Supercharge' in headlines"));
 
     let _ = mcp_client.cancel().await;
     harness.shutdown.cancel();
@@ -329,6 +305,7 @@ async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters
     let late_fb = RoundFeedback {
         round_id: timed_out.round_id.clone(),
         submitted_at: String::new(),
+        direction: Some(RoundDirection::Refine),
         overall_note: "Submitted after agent timeout".into(),
         items: vec![ItemFeedback {
             item_id: "item-1".into(),
@@ -337,6 +314,11 @@ async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters
             tags: vec![QuickTag::TooGeneric],
             note: "Add stronger contrast".into(),
             copy_edits: vec![],
+            selected_options: vec![],
+            spectrum_value: None,
+            answer: String::new(),
+            sketch_image_path: None,
+            sketch_data_url: None,
         }],
     };
     http.post(format!(
@@ -418,10 +400,9 @@ async fn duplex_stdio_mcp_transport_works_with_embedded_web_server() {
     let mcp_client = ClientConfig::default().serve(client_io).await.unwrap();
     let tools = mcp_client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names.len(), 2);
     assert!(names.contains(&"create_round"));
     assert!(names.contains(&"get_feedback"));
-    assert!(names.contains(&"get_taste_profile"));
-    assert!(names.contains(&"update_taste_profile"));
 
     let create_fut = tokio::spawn({
         let peer = mcp_client.peer().clone();
@@ -473,6 +454,7 @@ async fn duplex_stdio_mcp_transport_works_with_embedded_web_server() {
         .json(&RoundFeedback {
             round_id: round_id.clone(),
             submitted_at: String::new(),
+            direction: Some(RoundDirection::OnTrack),
             overall_note: String::new(),
             items: vec![ItemFeedback {
                 item_id: "pair-1".into(),
@@ -481,6 +463,11 @@ async fn duplex_stdio_mcp_transport_works_with_embedded_web_server() {
                 tags: vec![],
                 note: "4px fits technical UI".into(),
                 copy_edits: vec![],
+                selected_options: vec![],
+                spectrum_value: None,
+                answer: String::new(),
+                sketch_image_path: None,
+                sketch_data_url: None,
             }],
         })
         .send()
@@ -510,4 +497,286 @@ async fn bind_loopback_falls_back_when_port_busy_and_honors_strict_port() {
     let fallback_addr = fallback.local_addr().unwrap();
     assert_eq!(fallback_addr.ip().to_string(), "127.0.0.1");
     assert!(fallback_addr.port() > busy_port);
+}
+
+#[tokio::test]
+async fn question_items_and_rethink_direction_roundtrip_over_mcp() {
+    let harness = spawn_harness().await;
+    let http = reqwest::Client::new();
+
+    let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
+    let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
+
+    let args = json!({
+        "title": "Onboarding Reset",
+        "goal": "Leave the card-wizard local minimum and establish shared references",
+        "items": [
+            {
+                "id": "refs",
+                "kind": "question",
+                "category": "References",
+                "title": "Products you loved",
+                "question": "Which onboarding flows actually felt great to you?",
+                "response": {
+                    "kind": "text",
+                    "placeholder": "Product names, URLs, or what clicked"
+                }
+            },
+            {
+                "id": "paradigm",
+                "kind": "question",
+                "category": "Direction",
+                "title": "Entry paradigm",
+                "question": "What should happen in the first 30 seconds?",
+                "response": {
+                    "kind": "single_select",
+                    "options": [
+                        { "id": "sandbox", "label": "Live interactive sandbox" },
+                        { "id": "cli", "label": "CLI-first with live status" }
+                    ]
+                }
+            },
+            {
+                "id": "density",
+                "kind": "question",
+                "category": "Feel",
+                "title": "Density spectrum",
+                "question": "Where should the page sit?",
+                "response": {
+                    "kind": "spectrum",
+                    "spectrum": { "left_label": "Dense & technical", "right_label": "Airy & editorial" }
+                }
+            }
+        ]
+    });
+
+    let create_fut = tokio::spawn({
+        let peer = mcp_client.peer().clone();
+        async move {
+            peer.call_tool(
+                CallToolRequestParams::new("create_round")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    let round_id = loop {
+        let resp: serde_json::Value = http
+            .get(format!("{}/api/rounds/latest", harness.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(id) = resp["round"]["id"].as_str() {
+            break id.to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    http.post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
+        .json(&RoundFeedback {
+            round_id: round_id.clone(),
+            submitted_at: String::new(),
+            direction: Some(RoundDirection::Rethink),
+            overall_note: "Drop the multi-step form completely".into(),
+            items: vec![
+                ItemFeedback {
+                    item_id: "refs".into(),
+                    verdict: None,
+                    preferred_variant: None,
+                    tags: vec![],
+                    note: String::new(),
+                    copy_edits: vec![],
+                    selected_options: vec![],
+                    spectrum_value: None,
+                    answer: "Linear setup + Raycast quickstart".into(),
+                    sketch_image_path: None,
+                    sketch_data_url: None,
+                },
+                ItemFeedback {
+                    item_id: "paradigm".into(),
+                    verdict: None,
+                    preferred_variant: None,
+                    tags: vec![],
+                    note: String::new(),
+                    copy_edits: vec![],
+                    selected_options: vec!["sandbox".into()],
+                    spectrum_value: None,
+                    answer: String::new(),
+                    sketch_image_path: None,
+                    sketch_data_url: None,
+                },
+                ItemFeedback {
+                    item_id: "density".into(),
+                    verdict: None,
+                    preferred_variant: None,
+                    tags: vec![],
+                    note: String::new(),
+                    copy_edits: vec![],
+                    selected_options: vec![],
+                    spectrum_value: Some(2),
+                    answer: "Lean technical, not sparse marketing".into(),
+                    sketch_image_path: None,
+                    sketch_data_url: None,
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let res = create_fut.await.unwrap();
+    let out: CreateRoundOutput = extract_tool_json(&res);
+    let fb = out.feedback.unwrap();
+    assert_eq!(fb.direction, Some(RoundDirection::Rethink));
+    assert_eq!(fb.items[0].answer, "Linear setup + Raycast quickstart");
+    assert_eq!(fb.items[1].selected_options, vec!["sandbox"]);
+    assert_eq!(fb.items[2].spectrum_value, Some(2));
+
+    let _ = mcp_client.cancel().await;
+    harness.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn sketch_question_persists_png_and_returns_mcp_image_content() {
+    let harness = spawn_harness().await;
+    let http = reqwest::Client::new();
+
+    let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
+    let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
+
+    // Minimal valid 1x1 PNG
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let data_url = format!("data:image/png;base64,{TINY_PNG_B64}");
+
+    let args = json!({
+        "title": "Wireframe Sketch",
+        "goal": "Let the user draw the onboarding layout they have in mind",
+        "items": [{
+            "id": "wireframe",
+            "kind": "question",
+            "title": "Rough layout",
+            "question": "Sketch how you picture the first screen",
+            "response": {
+                "kind": "sketch",
+                "placeholder": "Optional note"
+            }
+        }]
+    });
+
+    let create_fut = tokio::spawn({
+        let peer = mcp_client.peer().clone();
+        async move {
+            peer.call_tool(
+                CallToolRequestParams::new("create_round")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    let round_id = loop {
+        let resp: serde_json::Value = http
+            .get(format!("{}/api/rounds/latest", harness.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(id) = resp["round"]["id"].as_str() {
+            break id.to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Non-PNG data URL must be rejected
+    let bad_res = http
+        .post(format!("{}/api/rounds/{round_id}/feedback", harness.base_url))
+        .json(&RoundFeedback {
+            round_id: round_id.clone(),
+            submitted_at: String::new(),
+            direction: None,
+            overall_note: String::new(),
+            items: vec![ItemFeedback {
+                item_id: "wireframe".into(),
+                verdict: None,
+                preferred_variant: None,
+                tags: vec![],
+                note: String::new(),
+                copy_edits: vec![],
+                selected_options: vec![],
+                spectrum_value: None,
+                answer: String::new(),
+                sketch_image_path: None,
+                sketch_data_url: Some("data:image/png;base64,bm90LWEtcG5n".into()),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Valid PNG submits cleanly
+    let ok_res = http
+        .post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
+        .json(&RoundFeedback {
+            round_id: round_id.clone(),
+            submitted_at: String::new(),
+            direction: Some(RoundDirection::OnTrack),
+            overall_note: String::new(),
+            items: vec![ItemFeedback {
+                item_id: "wireframe".into(),
+                verdict: None,
+                preferred_variant: None,
+                tags: vec![],
+                note: String::new(),
+                copy_edits: vec![],
+                selected_options: vec![],
+                spectrum_value: None,
+                answer: "Sidebar on left, live preview on right".into(),
+                sketch_image_path: None,
+                sketch_data_url: Some(data_url),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(ok_res.status().is_success());
+
+    // Saved PNG is served back over HTTP for reload hydration
+    let served_png = http
+        .get(format!(
+            "{}/api/rounds/{round_id}/drawings/wireframe",
+            harness.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(served_png.status().is_success());
+    assert_eq!(served_png.headers()["content-type"], "image/png");
+
+    // MCP create_round returns structured JSON + Content::image("image/png")
+    let res = create_fut.await.unwrap();
+    let out: CreateRoundOutput = extract_tool_json(&res);
+    let item_fb = &out.feedback.unwrap().items[0];
+    assert!(item_fb.sketch_image_path.is_some());
+    assert!(item_fb.sketch_data_url.is_none());
+
+    let image_block = res
+        .content
+        .iter()
+        .find_map(|c| c.as_image())
+        .expect("expected MCP ImageContent block in create_round response");
+    assert_eq!(image_block.mime_type, "image/png");
+    assert_eq!(image_block.data, TINY_PNG_B64);
+
+    let _ = mcp_client.cancel().await;
+    harness.shutdown.cancel();
 }

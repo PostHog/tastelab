@@ -6,12 +6,13 @@ use std::{
     time::Duration,
 };
 
+use base64::Engine as _;
 use rmcp::{
-    ErrorData, Json, Peer, RoleServer, ServerHandler,
+    ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        Implementation, ProgressNotificationParam, RequestMetaObject, ServerCapabilities,
-        ServerConfig,
+        CallToolResult, ContentBlock, Implementation, ProgressNotificationParam, RequestMetaObject,
+        ServerCapabilities, ServerConfig,
     },
     schemars::JsonSchema,
     tool, tool_handler, tool_router,
@@ -25,10 +26,7 @@ use crate::{
     config::ProjectConfig,
     server::{AppState, SseEvent},
     storage::now_iso8601_utc,
-    types::{
-        CreateRoundStatus, FeedbackStatus, ProfileData, ProfileScope, Round, RoundFeedback,
-        RoundItemInput,
-    },
+    types::{CreateRoundStatus, FeedbackStatus, Round, RoundFeedback, RoundItemInput},
 };
 
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
@@ -65,30 +63,6 @@ pub struct GetFeedbackOutput {
     pub round_id: String,
     pub status: FeedbackStatus,
     pub feedback: Option<RoundFeedback>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Debug, Default)]
-pub struct GetTasteProfileInput {
-    #[serde(default)]
-    pub project_dir: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct UpdateTasteProfileInput {
-    pub scope: ProfileScope,
-    #[serde(default)]
-    pub project_dir: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub append_rules: Option<Vec<String>>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct UpdateTasteProfileOutput {
-    pub scope: ProfileScope,
-    pub path: String,
-    pub updated_content: String,
 }
 
 #[derive(Clone)]
@@ -173,10 +147,37 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn tool_result_with_sketches<T: Serialize>(
+    payload: &T,
+    feedback: Option<&RoundFeedback>,
+) -> Result<CallToolResult, ErrorData> {
+    let value = serde_json::to_value(payload)
+        .map_err(|e| ErrorData::internal_error(format!("failed to serialize output: {e}"), None))?;
+    let mut result = CallToolResult::structured(value);
+
+    if let Some(fb) = feedback {
+        for item in &fb.items {
+            let Some(path) = item.sketch_image_path.as_deref() else {
+                continue;
+            };
+            if let Ok(bytes) = std::fs::read(path) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                result.content.push(ContentBlock::text(format!(
+                    "User sketch for item '{}' ({path}):",
+                    item.item_id
+                )));
+                result.content.push(ContentBlock::image(b64, "image/png"));
+            }
+        }
+    }
+
+    Ok(result)
+}
+
 #[tool_router]
 impl TasteLabMcp {
     #[tool(
-        description = "Create an interactive browser calibration round with 1..12 HTML/CSS/JS sketches, copy variants, pairs, or localhost URLs, and wait until the user submits structured feedback."
+        description = "Create an interactive browser calibration round with 1..12 items (HTML/CSS/JS sketches, copy variants, pairs, localhost URLs, or calibration questions with text/select/spectrum/sketch responses), and wait until the user submits structured feedback."
     )]
     pub async fn create_round(
         &self,
@@ -184,7 +185,7 @@ impl TasteLabMcp {
         meta: RequestMetaObject,
         peer: Peer<RoleServer>,
         request_ct: CancellationToken,
-    ) -> Result<Json<CreateRoundOutput>, ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let project_dir = self
             .resolve_project_dir(input.project_dir.as_deref(), &peer)
             .await;
@@ -271,12 +272,13 @@ impl TasteLabMcp {
             }
         };
 
-        Ok(Json(CreateRoundOutput {
+        let output = CreateRoundOutput {
             round_id,
             url,
             status,
             feedback,
-        }))
+        };
+        tool_result_with_sketches(&output, output.feedback.as_ref())
     }
 
     #[tool(
@@ -286,7 +288,7 @@ impl TasteLabMcp {
         &self,
         Parameters(input): Parameters<GetFeedbackInput>,
         peer: Peer<RoleServer>,
-    ) -> Result<Json<GetFeedbackOutput>, ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let project_dir = if input.project_dir.is_some() {
             self.resolve_project_dir(input.project_dir.as_deref(), &peer)
                 .await
@@ -305,58 +307,12 @@ impl TasteLabMcp {
             None => (FeedbackStatus::Pending, None),
         };
 
-        Ok(Json(GetFeedbackOutput {
+        let output = GetFeedbackOutput {
             round_id: input.round_id,
             status,
             feedback,
-        }))
-    }
-
-    #[tool(
-        description = "Read both user-level (~/.config/tastelab/taste.md) and project-level (<project>/.tastelab/taste.md) taste profiles."
-    )]
-    pub async fn get_taste_profile(
-        &self,
-        Parameters(input): Parameters<GetTasteProfileInput>,
-        peer: Peer<RoleServer>,
-    ) -> Result<Json<ProfileData>, ErrorData> {
-        let project_dir = self
-            .resolve_project_dir(input.project_dir.as_deref(), &peer)
-            .await;
-        let data = self
-            .state
-            .storage
-            .read_profiles(&project_dir)
-            .map_err(|e| ErrorData::internal_error(e, None))?;
-        Ok(Json(data))
-    }
-
-    #[tool(
-        description = "Update user-level or project-level taste.md via full Markdown replacement ('content') or deduped bullet additions ('append_rules')."
-    )]
-    pub async fn update_taste_profile(
-        &self,
-        Parameters(input): Parameters<UpdateTasteProfileInput>,
-        peer: Peer<RoleServer>,
-    ) -> Result<Json<UpdateTasteProfileOutput>, ErrorData> {
-        let project_dir = self
-            .resolve_project_dir(input.project_dir.as_deref(), &peer)
-            .await;
-        let (path, updated_content) = self
-            .state
-            .storage
-            .update_profile(input.scope, &project_dir, input.content, input.append_rules)
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
-
-        let _ = self.state.events_tx.send(SseEvent::ProfileUpdated {
-            scope: input.scope,
-        });
-
-        Ok(Json(UpdateTasteProfileOutput {
-            scope: input.scope,
-            path: path.to_string_lossy().into_owned(),
-            updated_content,
-        }))
+        };
+        tool_result_with_sketches(&output, output.feedback.as_ref())
     }
 }
 

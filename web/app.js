@@ -17,13 +17,6 @@
     activeIndex: 0, // 0..items.length - 1, or items.length for Summary
     feedback: null,
     saveTimer: null,
-    profileScope: 'project',
-    profileData: {
-      user_path: '',
-      user_content: '',
-      project_path: '',
-      project_content: '',
-    },
   };
 
   const els = {
@@ -31,7 +24,6 @@
     ratedCounter: document.getElementById('rated-counter'),
     viewportToggle: document.getElementById('viewport-toggle'),
     themeToggle: document.getElementById('theme-toggle'),
-    profileBtn: document.getElementById('profile-btn'),
     headerSubmitBtn: document.getElementById('header-submit-btn'),
     emptyState: document.getElementById('empty-state'),
     roundView: document.getElementById('round-view'),
@@ -46,7 +38,9 @@
     stageViewport: document.getElementById('stage-viewport'),
     renderContainer: document.getElementById('render-container'),
     liveDiffs: document.getElementById('live-diffs'),
+    verdictGroup: document.getElementById('verdict-group'),
     tagBar: document.getElementById('tag-bar'),
+    noteRow: document.getElementById('note-row'),
     itemNote: document.getElementById('item-note'),
     saveIndicator: document.getElementById('save-indicator'),
     prevBtn: document.getElementById('prev-btn'),
@@ -58,13 +52,6 @@
     submitRoundBtn: document.getElementById('submit-round-btn'),
     copySummaryBtn: document.getElementById('copy-summary-btn'),
     summaryCopyBtn: document.getElementById('summary-copy-btn'),
-    drawerBackdrop: document.getElementById('drawer-backdrop'),
-    profileDrawer: document.getElementById('profile-drawer'),
-    drawerCloseBtn: document.getElementById('drawer-close-btn'),
-    profilePath: document.getElementById('profile-path'),
-    profileEditor: document.getElementById('profile-editor'),
-    profileSaveBtn: document.getElementById('profile-save-btn'),
-    profileStatus: document.getElementById('profile-status'),
   };
 
   function isSafeLocalhostUrl(raw) {
@@ -105,6 +92,7 @@
     return {
       round_id: round.id,
       submitted_at: '',
+      direction: null,
       overall_note: '',
       items: round.items.map((it) => ({
         item_id: it.id,
@@ -113,6 +101,11 @@
         tags: [],
         note: '',
         copy_edits: [],
+        selected_options: [],
+        spectrum_value: null,
+        answer: '',
+        sketch_image_path: null,
+        sketch_data_url: null,
       })),
     };
   }
@@ -121,6 +114,7 @@
     const base = createEmptyFeedback(round);
     if (!existing) return base;
     base.submitted_at = existing.submitted_at || '';
+    base.direction = existing.direction || null;
     base.overall_note = existing.overall_note || '';
     const byId = new Map((existing.items || []).map((it) => [it.item_id, it]));
     base.items = round.items.map((it) => {
@@ -133,6 +127,11 @@
             tags: Array.isArray(prev.tags) ? prev.tags : [],
             note: prev.note || '',
             copy_edits: Array.isArray(prev.copy_edits) ? prev.copy_edits : [],
+            selected_options: Array.isArray(prev.selected_options) ? prev.selected_options : [],
+            spectrum_value: typeof prev.spectrum_value === 'number' ? prev.spectrum_value : null,
+            answer: prev.answer || '',
+            sketch_image_path: prev.sketch_image_path || null,
+            sketch_data_url: prev.sketch_data_url || null,
           }
         : {
             item_id: it.id,
@@ -141,9 +140,28 @@
             tags: [],
             note: '',
             copy_edits: [],
+            selected_options: [],
+            spectrum_value: null,
+            answer: '',
+            sketch_image_path: null,
+            sketch_data_url: null,
           };
     });
     return base;
+  }
+
+  function isItemAnswered(item, fb) {
+    if (!fb) return false;
+    if (item.kind === 'question') {
+      return (
+        fb.selected_options.length > 0 ||
+        fb.spectrum_value !== null ||
+        (fb.answer || '').trim().length > 0 ||
+        Boolean(fb.sketch_data_url) ||
+        Boolean(fb.sketch_image_path)
+      );
+    }
+    return fb.verdict !== null;
   }
 
   function currentItem() {
@@ -199,8 +217,9 @@
       return;
     }
     els.roundTitle.textContent = state.round.title;
-    const rated = state.feedback.items.filter((i) => i.verdict !== null).length;
-    els.ratedCounter.textContent = `${rated}/${state.round.items.length} rated`;
+    const done = state.round.items.filter((it) => isItemAnswered(it, feedbackFor(it.id))).length;
+    const hasQuestions = state.round.items.some((it) => it.kind === 'question');
+    els.ratedCounter.textContent = `${done}/${state.round.items.length} ${hasQuestions ? 'answered' : 'rated'}`;
     els.ratedCounter.hidden = false;
     els.headerSubmitBtn.hidden = false;
     els.headerSubmitBtn.textContent =
@@ -216,7 +235,15 @@
       btn.type = 'button';
       btn.className = `strip-pill${state.activeIndex === idx ? ' active' : ''}`;
       const dot = document.createElement('span');
-      dot.className = `dot${fb && fb.verdict ? ` dot-${fb.verdict}` : ''}`;
+      const dotClass =
+        item.kind === 'question'
+          ? isItemAnswered(item, fb)
+            ? ' dot-accept'
+            : ''
+          : fb && fb.verdict
+            ? ` dot-${fb.verdict}`
+            : '';
+      dot.className = `dot${dotClass}`;
       const label = document.createElement('span');
       label.textContent = `${idx + 1}. ${item.title}`;
       btn.append(dot, label);
@@ -250,7 +277,278 @@
     return iframe;
   }
 
+  let activeSketchPasteHandler = null;
+
+  function renderSketchpad(card, item, fb, resp) {
+    const W = 900;
+    const H = 520;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    canvas.className = 'sketchpad-canvas';
+    const ctx = canvas.getContext('2d');
+
+    let tool = 'pen';
+    let color = '#111113';
+    let strokeWidth = 3;
+    let drawing = false;
+    let hasInk = Boolean(fb.sketch_data_url || fb.sketch_image_path);
+    const history = [];
+
+    const fillWhite = () => {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, W, H);
+    };
+    fillWhite();
+
+    const drawImageContained = (img) => {
+      fillWhite();
+      const scale = Math.min(W / img.width, H / img.height);
+      const dw = img.width * scale;
+      const dh = img.height * scale;
+      ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    };
+
+    const loadUrlOntoCanvas = (src, markHasInk) => {
+      const img = new Image();
+      img.onload = () => {
+        drawImageContained(img);
+        if (markHasInk) {
+          hasInk = true;
+          commitCanvas(false);
+        }
+      };
+      img.src = src;
+    };
+
+    const commitCanvas = (pushHistory = true) => {
+      if (pushHistory) {
+        history.push(canvas.toDataURL('image/png'));
+        if (history.length > 25) history.shift();
+      }
+      if (hasInk) {
+        fb.sketch_data_url = canvas.toDataURL('image/png');
+      } else {
+        fb.sketch_data_url = '';
+        fb.sketch_image_path = null;
+      }
+      updateHeader();
+      renderStrip();
+      scheduleDraftSave();
+    };
+
+    if (fb.sketch_data_url) {
+      loadUrlOntoCanvas(fb.sketch_data_url, false);
+    } else if (fb.sketch_image_path) {
+      loadUrlOntoCanvas(
+        `/api/rounds/${encodeURIComponent(state.round.id)}/drawings/${encodeURIComponent(item.id)}?t=${Date.now()}`,
+        false
+      );
+    }
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'sketchpad-toolbar';
+
+    const leftGroup = document.createElement('div');
+    leftGroup.className = 'sketchpad-group';
+
+    const penBtn = document.createElement('button');
+    penBtn.type = 'button';
+    penBtn.className = 'btn btn-xs btn-primary';
+    penBtn.textContent = 'Pen';
+
+    const eraserBtn = document.createElement('button');
+    eraserBtn.type = 'button';
+    eraserBtn.className = 'btn btn-xs btn-ghost';
+    eraserBtn.textContent = 'Eraser';
+
+    const syncToolBtns = () => {
+      penBtn.className = `btn btn-xs ${tool === 'pen' ? 'btn-primary' : 'btn-ghost'}`;
+      eraserBtn.className = `btn btn-xs ${tool === 'eraser' ? 'btn-primary' : 'btn-ghost'}`;
+    };
+    penBtn.addEventListener('click', () => {
+      tool = 'pen';
+      syncToolBtns();
+    });
+    eraserBtn.addEventListener('click', () => {
+      tool = 'eraser';
+      syncToolBtns();
+    });
+
+    leftGroup.append(penBtn, eraserBtn);
+
+    const colors = [
+      { hex: '#111113', name: 'Black' },
+      { hex: '#2563eb', name: 'Blue' },
+      { hex: '#dc2626', name: 'Red' },
+    ];
+    const swatchBtns = [];
+    colors.forEach((c) => {
+      const sw = document.createElement('button');
+      sw.type = 'button';
+      sw.className = `swatch-btn${c.hex === color ? ' active' : ''}`;
+      sw.style.background = c.hex;
+      sw.title = c.name;
+      sw.addEventListener('click', () => {
+        color = c.hex;
+        tool = 'pen';
+        syncToolBtns();
+        swatchBtns.forEach((b) => b.classList.toggle('active', b === sw));
+      });
+      swatchBtns.push(sw);
+      leftGroup.appendChild(sw);
+    });
+
+    const sizeBtn = document.createElement('button');
+    sizeBtn.type = 'button';
+    sizeBtn.className = 'btn btn-xs btn-ghost';
+    sizeBtn.textContent = 'Stroke: Thin';
+    sizeBtn.addEventListener('click', () => {
+      strokeWidth = strokeWidth === 3 ? 7 : 3;
+      sizeBtn.textContent = strokeWidth === 3 ? 'Stroke: Thin' : 'Stroke: Thick';
+    });
+    leftGroup.appendChild(sizeBtn);
+
+    const rightGroup = document.createElement('div');
+    rightGroup.className = 'sketchpad-group';
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/*';
+    fileInput.hidden = true;
+    const importBlob = (blob) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          history.push(canvas.toDataURL('image/png'));
+          loadUrlOntoCanvas(reader.result, true);
+        }
+      };
+      reader.readAsDataURL(blob);
+    };
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files[0]) {
+        importBlob(fileInput.files[0]);
+        fileInput.value = '';
+      }
+    });
+
+    const uploadBtn = document.createElement('button');
+    uploadBtn.type = 'button';
+    uploadBtn.className = 'btn btn-xs btn-ghost';
+    uploadBtn.textContent = 'Paste / Upload image';
+    uploadBtn.title = 'Upload an image or press Cmd/Ctrl+V to paste a screenshot and draw on it';
+    uploadBtn.addEventListener('click', () => fileInput.click());
+
+    const undoBtn = document.createElement('button');
+    undoBtn.type = 'button';
+    undoBtn.className = 'btn btn-xs btn-ghost';
+    undoBtn.textContent = 'Undo';
+    undoBtn.addEventListener('click', () => {
+      if (history.length === 0) {
+        fillWhite();
+        hasInk = false;
+        commitCanvas(false);
+        return;
+      }
+      const prev = history.pop();
+      loadUrlOntoCanvas(prev, false);
+      fb.sketch_data_url = prev;
+      updateHeader();
+      renderStrip();
+      scheduleDraftSave();
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'btn btn-xs btn-ghost';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', () => {
+      history.push(canvas.toDataURL('image/png'));
+      fillWhite();
+      hasInk = false;
+      commitCanvas(false);
+    });
+
+    rightGroup.append(fileInput, uploadBtn, undoBtn, clearBtn);
+    toolbar.append(leftGroup, rightGroup);
+
+    const pointFromEvent = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: ((ev.clientX - rect.left) / rect.width) * W,
+        y: ((ev.clientY - rect.top) / rect.height) * H,
+      };
+    };
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      canvas.setPointerCapture(ev.pointerId);
+      history.push(canvas.toDataURL('image/png'));
+      if (history.length > 25) history.shift();
+      drawing = true;
+      hasInk = true;
+      const p = pointFromEvent(ev);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = tool === 'eraser' ? '#ffffff' : color;
+      ctx.lineWidth = tool === 'eraser' ? strokeWidth * 5 : strokeWidth;
+      ctx.lineTo(p.x + 0.1, p.y + 0.1);
+      ctx.stroke();
+    });
+
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!drawing) return;
+      const p = pointFromEvent(ev);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    });
+
+    const finishStroke = () => {
+      if (!drawing) return;
+      drawing = false;
+      ctx.closePath();
+      commitCanvas(false);
+    };
+    canvas.addEventListener('pointerup', finishStroke);
+    canvas.addEventListener('pointercancel', finishStroke);
+
+    activeSketchPasteHandler = (ev) => {
+      const items = ev.clipboardData && ev.clipboardData.items;
+      if (!items) return;
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const blob = it.getAsFile();
+          if (blob) {
+            ev.preventDefault();
+            importBlob(blob);
+            return;
+          }
+        }
+      }
+    };
+
+    const caption = document.createElement('textarea');
+    caption.className = 'note-input';
+    caption.rows = 2;
+    caption.placeholder =
+      resp.placeholder || 'Optional note explaining your sketch (you can also Cmd/Ctrl+V a screenshot onto the canvas)…';
+    caption.value = fb.answer || '';
+    caption.addEventListener('input', () => {
+      fb.answer = caption.value;
+      updateHeader();
+      renderStrip();
+      scheduleDraftSave();
+    });
+
+    card.append(toolbar, canvas, caption);
+  }
+
   function renderSketchStage(item) {
+    activeSketchPasteHandler = null;
     els.renderContainer.innerHTML = '';
     const fb = feedbackFor(item.id);
 
@@ -381,6 +679,136 @@
         card.appendChild(err);
       }
       els.renderContainer.appendChild(card);
+    } else if (item.kind === 'question' && item.response) {
+      const resp = item.response;
+      const card = document.createElement('div');
+      card.className = 'question-card';
+
+      if (resp.context) {
+        const ctx = document.createElement('p');
+        ctx.className = 'question-context';
+        ctx.textContent = resp.context;
+        card.appendChild(ctx);
+      }
+
+      if (resp.kind === 'single_select' || resp.kind === 'multi_select') {
+        const hint = document.createElement('span');
+        hint.className = 'question-hint';
+        hint.textContent = resp.kind === 'multi_select' ? 'Choose one or more' : 'Choose one';
+        card.appendChild(hint);
+
+        const list = document.createElement('div');
+        list.className = 'option-list';
+        (resp.options || []).forEach((opt) => {
+          const selected = fb.selected_options.includes(opt.id);
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `option-card${selected ? ' selected' : ''}`;
+          const lbl = document.createElement('span');
+          lbl.className = 'option-label';
+          lbl.textContent = opt.label;
+          btn.appendChild(lbl);
+          if (opt.description) {
+            const desc = document.createElement('span');
+            desc.className = 'option-desc';
+            desc.textContent = opt.description;
+            btn.appendChild(desc);
+          }
+          btn.addEventListener('click', () => {
+            if (resp.kind === 'single_select') {
+              fb.selected_options = selected ? [] : [opt.id];
+            } else if (selected) {
+              fb.selected_options = fb.selected_options.filter((id) => id !== opt.id);
+            } else {
+              fb.selected_options = [...fb.selected_options, opt.id];
+            }
+            updateHeader();
+            renderStrip();
+            renderSketchStage(item);
+            scheduleDraftSave();
+          });
+          list.appendChild(btn);
+        });
+        card.appendChild(list);
+
+        const otherWrap = document.createElement('div');
+        const otherLbl = document.createElement('label');
+        otherLbl.className = 'field-label';
+        otherLbl.textContent = 'Other / write your own (optional)';
+        const otherInput = document.createElement('textarea');
+        otherInput.className = 'note-input';
+        otherInput.rows = 2;
+        otherInput.placeholder =
+          resp.placeholder || 'None of these fit? Describe what you actually want or paste references…';
+        otherInput.value = fb.answer || '';
+        otherInput.addEventListener('input', () => {
+          fb.answer = otherInput.value;
+          updateHeader();
+          renderStrip();
+          scheduleDraftSave();
+        });
+        otherWrap.append(otherLbl, otherInput);
+        card.appendChild(otherWrap);
+      } else if (resp.kind === 'spectrum' && resp.spectrum) {
+        const wrap = document.createElement('div');
+        wrap.className = 'spectrum-wrap';
+        const poles = document.createElement('div');
+        poles.className = 'spectrum-poles';
+        const left = document.createElement('span');
+        left.textContent = `1 — ${resp.spectrum.left_label}`;
+        const right = document.createElement('span');
+        right.textContent = `${resp.spectrum.right_label} — 5`;
+        poles.append(left, right);
+
+        const stops = document.createElement('div');
+        stops.className = 'spectrum-stops';
+        [1, 2, 3, 4, 5].forEach((val) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `spectrum-stop${fb.spectrum_value === val ? ' selected' : ''}`;
+          btn.textContent = String(val);
+          btn.addEventListener('click', () => {
+            fb.spectrum_value = fb.spectrum_value === val ? null : val;
+            updateHeader();
+            renderStrip();
+            renderSketchStage(item);
+            scheduleDraftSave();
+          });
+          stops.appendChild(btn);
+        });
+        wrap.append(poles, stops);
+        card.appendChild(wrap);
+
+        const nuance = document.createElement('textarea');
+        nuance.className = 'note-input';
+        nuance.rows = 2;
+        nuance.placeholder = resp.placeholder || 'Optional nuance or reference…';
+        nuance.value = fb.answer || '';
+        nuance.addEventListener('input', () => {
+          fb.answer = nuance.value;
+          updateHeader();
+          renderStrip();
+          scheduleDraftSave();
+        });
+        card.appendChild(nuance);
+      } else if (resp.kind === 'sketch') {
+        renderSketchpad(card, item, fb, resp);
+      } else {
+        const area = document.createElement('textarea');
+        area.className = 'note-input';
+        area.rows = 5;
+        area.placeholder = resp.placeholder || 'Write your thoughts, references, or links…';
+        area.value = fb.answer || '';
+        area.addEventListener('input', () => {
+          fb.answer = area.value;
+          updateHeader();
+          renderStrip();
+          scheduleDraftSave();
+        });
+        card.appendChild(area);
+      }
+
+      els.renderContainer.appendChild(card);
     }
   }
 
@@ -420,31 +848,39 @@
   }
 
   function renderFeedbackControls(item) {
-    const fb = feedbackFor(item.id);
-    document.querySelectorAll('.verdict-btn').forEach((btn) => {
-      btn.classList.toggle('active', fb.verdict === btn.dataset.verdict);
-    });
+    const isQuestion = item.kind === 'question';
+    els.verdictGroup.hidden = isQuestion;
+    els.tagBar.hidden = isQuestion;
+    els.noteRow.hidden = isQuestion;
 
-    els.tagBar.innerHTML = '';
-    QUICK_TAGS.forEach((tag) => {
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      const active = fb.tags.includes(tag.id);
-      pill.className = `tag-pill${active ? ' active' : ''}`;
-      pill.textContent = tag.label;
-      pill.addEventListener('click', () => {
-        if (fb.tags.includes(tag.id)) {
-          fb.tags = fb.tags.filter((t) => t !== tag.id);
-        } else {
-          fb.tags.push(tag.id);
-        }
-        renderFeedbackControls(item);
-        scheduleDraftSave();
+    if (!isQuestion) {
+      const fb = feedbackFor(item.id);
+      document.querySelectorAll('.verdict-btn').forEach((btn) => {
+        btn.classList.toggle('active', fb.verdict === btn.dataset.verdict);
       });
-      els.tagBar.appendChild(pill);
-    });
 
-    els.itemNote.value = fb.note || '';
+      els.tagBar.innerHTML = '';
+      QUICK_TAGS.forEach((tag) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        const active = fb.tags.includes(tag.id);
+        pill.className = `tag-pill${active ? ' active' : ''}`;
+        pill.textContent = tag.label;
+        pill.addEventListener('click', () => {
+          if (fb.tags.includes(tag.id)) {
+            fb.tags = fb.tags.filter((t) => t !== tag.id);
+          } else {
+            fb.tags.push(tag.id);
+          }
+          renderFeedbackControls(item);
+          scheduleDraftSave();
+        });
+        els.tagBar.appendChild(pill);
+      });
+
+      els.itemNote.value = fb.note || '';
+    }
+
     els.prevBtn.disabled = state.activeIndex === 0;
     els.nextBtn.textContent =
       state.activeIndex === state.round.items.length - 1 ? 'Summary →' : 'Next →';
@@ -456,6 +892,9 @@
     els.submitRoundBtn.textContent =
       state.status === 'submitted' ? 'Submitted to agent ✓' : 'Submit to agent';
     els.overallNote.value = state.feedback.overall_note || '';
+    document.querySelectorAll('.direction-btn').forEach((btn) => {
+      btn.classList.toggle('active', state.feedback.direction === btn.dataset.direction);
+    });
 
     els.summaryList.innerHTML = '';
     state.round.items.forEach((item, idx) => {
@@ -473,10 +912,51 @@
       left.textContent = `${idx + 1}. ${item.title}`;
       const badge = document.createElement('span');
       badge.className = 'item-kind-badge';
-      badge.textContent = fb.verdict ? fb.verdict.toUpperCase() : 'UNRATED';
+      badge.textContent =
+        item.kind === 'question'
+          ? isItemAnswered(item, fb)
+            ? 'ANSWERED'
+            : 'SKIPPED'
+          : fb.verdict
+            ? fb.verdict.toUpperCase()
+            : 'UNRATED';
       top.append(left, badge);
       card.appendChild(top);
 
+      if (fb.selected_options.length > 0) {
+        const optMap = new Map(
+          ((item.response && item.response.options) || []).map((o) => [o.id, o.label])
+        );
+        const sel = document.createElement('div');
+        sel.className = 'summary-meta';
+        sel.textContent = `Selected: ${fb.selected_options.map((id) => optMap.get(id) || id).join(', ')}`;
+        card.appendChild(sel);
+      }
+      if (fb.spectrum_value !== null) {
+        const sp = document.createElement('div');
+        sp.className = 'summary-meta';
+        const poles =
+          item.response && item.response.spectrum
+            ? ` (${item.response.spectrum.left_label} ↔ ${item.response.spectrum.right_label})`
+            : '';
+        sp.textContent = `Spectrum: ${fb.spectrum_value}/5${poles}`;
+        card.appendChild(sp);
+      }
+      if (fb.answer) {
+        const ans = document.createElement('div');
+        ans.className = 'summary-meta';
+        ans.textContent = `Answer: "${fb.answer}"`;
+        card.appendChild(ans);
+      }
+      if (fb.sketch_data_url || fb.sketch_image_path) {
+        const thumb = document.createElement('img');
+        thumb.className = 'summary-sketch-thumb';
+        thumb.alt = `Sketch for ${item.title}`;
+        thumb.src =
+          fb.sketch_data_url ||
+          `/api/rounds/${encodeURIComponent(state.round.id)}/drawings/${encodeURIComponent(item.id)}`;
+        card.appendChild(thumb);
+      }
       if (fb.preferred_variant) {
         const pv = document.createElement('div');
         pv.className = 'summary-meta';
@@ -547,9 +1027,23 @@
   function formatMarkdownSummary() {
     if (!state.round || !state.feedback) return '';
     const lines = [`# TasteLab Feedback: ${state.round.title}`, ''];
+    if (state.feedback.direction) {
+      lines.push(`**Direction:** ${state.feedback.direction}`, '');
+    }
     state.round.items.forEach((item, idx) => {
       const fb = feedbackFor(item.id);
-      lines.push(`## ${idx + 1}. ${item.title} (${fb.verdict || 'unrated'})`);
+      const status =
+        item.kind === 'question'
+          ? isItemAnswered(item, fb)
+            ? 'answered'
+            : 'skipped'
+          : fb.verdict || 'unrated';
+      lines.push(`## ${idx + 1}. ${item.title} (${status})`);
+      if (fb.selected_options.length) lines.push(`- Selected: ${fb.selected_options.join(', ')}`);
+      if (fb.spectrum_value !== null) lines.push(`- Spectrum: ${fb.spectrum_value}/5`);
+      if (fb.answer) lines.push(`- Answer: ${fb.answer}`);
+      if (fb.sketch_image_path) lines.push(`- Sketch PNG: ${fb.sketch_image_path}`);
+      else if (fb.sketch_data_url) lines.push(`- Sketch PNG: (attached)`);
       if (fb.preferred_variant) lines.push(`- Preferred: ${fb.preferred_variant}`);
       if (fb.tags.length) lines.push(`- Tags: ${fb.tags.join(', ')}`);
       if (fb.note) lines.push(`- Note: ${fb.note}`);
@@ -609,61 +1103,6 @@
     renderActiveStage();
   }
 
-  async function openProfileDrawer() {
-    els.drawerBackdrop.hidden = false;
-    els.profileDrawer.hidden = false;
-    els.profileStatus.textContent = 'Loading…';
-    try {
-      const res = await fetch('/api/profile');
-      if (res.ok) {
-        state.profileData = await res.json();
-      }
-      syncDrawerEditor();
-      els.profileStatus.textContent = '';
-    } catch {
-      els.profileStatus.textContent = 'Failed to load profile';
-    }
-  }
-
-  function syncDrawerEditor() {
-    document.querySelectorAll('.drawer-tab').forEach((tab) => {
-      tab.classList.toggle('active', tab.dataset.scope === state.profileScope);
-    });
-    if (state.profileScope === 'project') {
-      els.profilePath.textContent = state.profileData.project_path || '.tastelab/taste.md';
-      els.profileEditor.value = state.profileData.project_content || '';
-    } else {
-      els.profilePath.textContent = state.profileData.user_path || '~/.config/tastelab/taste.md';
-      els.profileEditor.value = state.profileData.user_content || '';
-    }
-  }
-
-  function closeProfileDrawer() {
-    els.drawerBackdrop.hidden = true;
-    els.profileDrawer.hidden = true;
-  }
-
-  async function saveActiveProfile() {
-    const content = els.profileEditor.value;
-    els.profileStatus.textContent = 'Saving…';
-    try {
-      const res = await fetch(`/api/profile/${state.profileScope}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
-      });
-      if (!res.ok) throw new Error('save failed');
-      if (state.profileScope === 'project') {
-        state.profileData.project_content = content;
-      } else {
-        state.profileData.user_content = content;
-      }
-      els.profileStatus.textContent = 'Saved ✓';
-    } catch {
-      els.profileStatus.textContent = 'Save failed';
-    }
-  }
-
   els.themeToggle.addEventListener('click', () => {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     localStorage.setItem('tastelab:theme', state.theme);
@@ -714,6 +1153,16 @@
     scheduleDraftSave();
   });
 
+  document.querySelectorAll('.direction-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.feedback) return;
+      const d = btn.dataset.direction;
+      state.feedback.direction = state.feedback.direction === d ? null : d;
+      renderSummaryStage();
+      scheduleDraftSave();
+    });
+  });
+
   els.prevBtn.addEventListener('click', () => {
     if (state.activeIndex > 0) {
       state.activeIndex -= 1;
@@ -746,24 +1195,6 @@
   els.copySummaryBtn.addEventListener('click', () => handleCopySummary(els.copySummaryBtn));
   els.summaryCopyBtn.addEventListener('click', () => handleCopySummary(els.summaryCopyBtn));
 
-  els.profileBtn.addEventListener('click', openProfileDrawer);
-  els.drawerCloseBtn.addEventListener('click', closeProfileDrawer);
-  els.drawerBackdrop.addEventListener('click', closeProfileDrawer);
-  els.profileSaveBtn.addEventListener('click', saveActiveProfile);
-
-  document.querySelectorAll('.drawer-tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      if (state.profileScope === 'project') {
-        state.profileData.project_content = els.profileEditor.value;
-      } else {
-        state.profileData.user_content = els.profileEditor.value;
-      }
-      state.profileScope = tab.dataset.scope;
-      els.profileStatus.textContent = '';
-      syncDrawerEditor();
-    });
-  });
-
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
@@ -786,8 +1217,14 @@
     }
   });
 
+  window.addEventListener('paste', (ev) => {
+    if (activeSketchPasteHandler) {
+      activeSketchPasteHandler(ev);
+    }
+  });
+
   window.addEventListener('keydown', (ev) => {
-    if (!state.round || !els.profileDrawer.hidden) return;
+    if (!state.round) return;
     const target = ev.target;
     if (
       target &&
@@ -801,7 +1238,7 @@
 
     const key = ev.key.toLowerCase();
     const item = currentItem();
-    if (item && (key === 'a' || key === 'm' || key === 'r')) {
+    if (item && item.kind !== 'question' && (key === 'a' || key === 'm' || key === 'r')) {
       const map = { a: 'accept', m: 'maybe', r: 'reject' };
       const fb = feedbackFor(item.id);
       const v = map[key];
@@ -838,15 +1275,6 @@
         }
       } catch {
         // ignore
-      }
-    });
-    es.addEventListener('profile_updated', async () => {
-      if (!els.profileDrawer.hidden) {
-        const res = await fetch('/api/profile');
-        if (res.ok) {
-          state.profileData = await res.json();
-          syncDrawerEditor();
-        }
       }
     });
   }

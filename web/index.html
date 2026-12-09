@@ -23,9 +23,6 @@
       <button id="theme-toggle" class="btn btn-ghost" type="button" title="Toggle Light / Dark theme">
         Theme: Light
       </button>
-      <button id="profile-btn" class="btn btn-ghost" type="button">
-        Taste Profile
-      </button>
       <button id="header-submit-btn" class="btn btn-primary" type="button" hidden>
         Review &amp; Submit
       </button>
@@ -63,9 +60,9 @@
 
         <div id="live-diffs" class="live-diffs" hidden></div>
 
-        <div class="feedback-panel">
+        <div id="feedback-panel" class="feedback-panel">
           <div class="feedback-row">
-            <div class="verdict-group" role="group" aria-label="Verdict">
+            <div id="verdict-group" class="verdict-group" role="group" aria-label="Verdict">
               <button type="button" class="btn verdict-btn" data-verdict="accept">
                 <span class="dot dot-accept"></span> Accept <kbd>A</kbd>
               </button>
@@ -78,6 +75,7 @@
             </div>
 
             <div class="nav-group">
+              <span id="save-indicator" class="save-indicator">Saved</span>
               <button id="prev-btn" type="button" class="btn btn-ghost">← Previous</button>
               <button id="next-btn" type="button" class="btn btn-ghost">Next →</button>
             </div>
@@ -85,7 +83,7 @@
 
           <div id="tag-bar" class="tag-bar" role="group" aria-label="Quick tags"></div>
 
-          <div class="note-row">
+          <div id="note-row" class="note-row">
             <label for="item-note" class="sr-only">Notes for this item</label>
             <textarea
               id="item-note"
@@ -93,7 +91,6 @@
               rows="2"
               placeholder="Short note for the agent (what works, what to change)…"
             ></textarea>
-            <span id="save-indicator" class="save-indicator">Saved</span>
           </div>
         </div>
       </div>
@@ -113,6 +110,21 @@
 
         <div id="summary-list" class="summary-list"></div>
 
+        <div class="direction-box">
+          <span class="field-label">Overall direction</span>
+          <div id="direction-group" class="direction-group" role="group" aria-label="Overall direction">
+            <button type="button" class="btn direction-btn" data-direction="on_track">
+              <span class="dot dot-accept"></span> On track
+            </button>
+            <button type="button" class="btn direction-btn" data-direction="refine">
+              <span class="dot dot-maybe"></span> Close, refine these
+            </button>
+            <button type="button" class="btn direction-btn" data-direction="rethink">
+              <span class="dot dot-reject"></span> Wrong direction — rethink from scratch
+            </button>
+          </div>
+        </div>
+
         <div class="overall-note-box">
           <label for="overall-note" class="field-label">Overall direction &amp; synthesis note (optional)</label>
           <textarea
@@ -130,35 +142,6 @@
       </div>
     </section>
   </main>
-
-  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-  <aside id="profile-drawer" class="profile-drawer" aria-label="Taste Profile" hidden>
-    <div class="drawer-header">
-      <h2>Taste Profile</h2>
-      <button id="drawer-close-btn" type="button" class="btn btn-ghost">Close</button>
-    </div>
-    <div class="drawer-tabs" role="tablist">
-      <button type="button" class="drawer-tab active" data-scope="project" role="tab">
-        Project (<code>.tastelab/taste.md</code>)
-      </button>
-      <button type="button" class="drawer-tab" data-scope="user" role="tab">
-        Personal (<code>~/.config/tastelab/taste.md</code>)
-      </button>
-    </div>
-    <div class="drawer-body">
-      <p id="profile-path" class="profile-path"></p>
-      <textarea
-        id="profile-editor"
-        class="profile-editor"
-        spellcheck="false"
-        placeholder="# Taste rules in Markdown…"
-      ></textarea>
-    </div>
-    <div class="drawer-footer">
-      <span id="profile-status" class="save-indicator"></span>
-      <button id="profile-save-btn" type="button" class="btn btn-primary">Save taste.md</button>
-    </div>
-  </aside>
 
   <script src="/app.js"></script>
 </body>

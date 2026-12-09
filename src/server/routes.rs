@@ -16,7 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::{
     server::{AppState, SseClientGuard, SseEvent, WebAssets},
     theme::wrap_sketch_html,
-    types::{FeedbackStatus, ProfileScope, Round, RoundFeedback},
+    types::{FeedbackStatus, Round, RoundFeedback},
 };
 
 fn embedded_asset(path: &str, content_type: &'static str) -> Response {
@@ -198,6 +198,34 @@ pub async fn get_sketch_handler(
         .into_response())
 }
 
+pub async fn get_drawing_handler(
+    State(state): State<Arc<AppState>>,
+    Path((id, item_id)): Path<(String, String)>,
+) -> Result<Response, (StatusCode, String)> {
+    let dir = state.project_for_round(&id);
+    let bytes = state
+        .storage
+        .load_drawing(&dir, &id, &item_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("drawing '{item_id}' in round '{id}' not found"),
+            )
+        })?;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 #[derive(Serialize)]
 pub struct OkResponse {
     pub ok: bool,
@@ -234,45 +262,5 @@ pub async fn submit_round_handler(
         .events_tx
         .send(SseEvent::RoundSubmitted { round_id: id });
 
-    Ok(Json(OkResponse { ok: true }))
-}
-
-pub async fn get_profile_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<crate::types::ProfileData>, (StatusCode, String)> {
-    let dir = state.active_project();
-    let data = state
-        .storage
-        .read_profiles(&dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(data))
-}
-
-#[derive(Deserialize)]
-pub struct PutProfileBody {
-    pub content: String,
-}
-
-pub async fn put_profile_handler(
-    State(state): State<Arc<AppState>>,
-    Path(scope_str): Path<String>,
-    Json(body): Json<PutProfileBody>,
-) -> Result<Json<OkResponse>, (StatusCode, String)> {
-    let scope = match scope_str.as_str() {
-        "user" => ProfileScope::User,
-        "project" => ProfileScope::Project,
-        other => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("unknown profile scope '{other}'; expected 'user' or 'project'"),
-            ));
-        }
-    };
-    let dir = state.active_project();
-    state
-        .storage
-        .update_profile(scope, &dir, Some(body.content), None)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let _ = state.events_tx.send(SseEvent::ProfileUpdated { scope });
     Ok(Json(OkResponse { ok: true }))
 }
