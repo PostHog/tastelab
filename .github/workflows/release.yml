@@ -47,8 +47,8 @@ jobs:
             echo "Release tag $RELEASE_TAG does not match Cargo.toml version $version" >&2
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Smoke test executable
