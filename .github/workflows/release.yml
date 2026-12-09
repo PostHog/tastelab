@@ -1,0 +1,161 @@
+name: Release executables
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to retry (for example, v0.1.0)
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: darwin-x64
+          - os: macos-15
+            target: darwin-arm64
+          - os: ubuntu-24.04
+            target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: windows-2025
+            target: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Verify Cargo.toml version matches tag
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "Release tag $RELEASE_TAG does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Smoke test executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ./target/release/tastelab --help >/dev/null
+          ./target/release/tastelab serve --no-open --port 4199 --strict-port &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            curl --fail --silent http://127.0.0.1:4199/api/rounds/latest >/dev/null && exit 0
+            sleep 1
+          done
+          exit 1
+      - name: Smoke test executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & .\target\release\tastelab.exe --help | Out-Null
+          $stdout = "$env:RUNNER_TEMP/tastelab.stdout.log"
+          $stderr = "$env:RUNNER_TEMP/tastelab.stderr.log"
+          $process = Start-Process -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -FilePath .\target\release\tastelab.exe -ArgumentList "serve", "--no-open", "--port", "4199", "--strict-port" -PassThru
+          try {
+            foreach ($attempt in 1..30) {
+              if ($process.HasExited) { exit 1 }
+              try {
+                Invoke-WebRequest http://127.0.0.1:4199/api/rounds/latest -TimeoutSec 2 -UseBasicParsing | Out-Null
+                exit 0
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            exit 1
+          } finally {
+            Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            Get-Content $stdout -ErrorAction SilentlyContinue
+            Get-Content $stderr -ErrorAction SilentlyContinue
+          }
+      - name: Package executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release
+          cp target/release/tastelab "release/tastelab-${{ matrix.target }}"
+          chmod 755 "release/tastelab-${{ matrix.target }}"
+          tar -C release -czf "release/tastelab-${{ matrix.target }}.tar.gz" "tastelab-${{ matrix.target }}"
+          (cd release && shasum -a 256 "tastelab-${{ matrix.target }}.tar.gz" > "tastelab-${{ matrix.target }}.tar.gz.sha256")
+      - name: Package executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item target\release\tastelab.exe "release\tastelab-${{ matrix.target }}.exe"
+          Compress-Archive "release\tastelab-${{ matrix.target }}.exe" "release\tastelab-${{ matrix.target }}.zip"
+          $hash = (Get-FileHash "release\tastelab-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  tastelab-${{ matrix.target }}.zip" | Set-Content "release\tastelab-${{ matrix.target }}.zip.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tastelab-${{ matrix.target }}
+          path: |
+            release/*.tar.gz
+            release/*.zip
+            release/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          pattern: tastelab-*
+          merge-multiple: true
+      - name: Create release and upload executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  test-installer:
+    name: Test install.sh on ${{ matrix.os }}
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Install via install.sh and smoke test
+        shell: bash
+        run: |
+          TASTELAB_VERSION="$RELEASE_TAG" TASTELAB_INSTALL_DIR="$RUNNER_TEMP/bin" sh ./install.sh
+          "$RUNNER_TEMP/bin/tastelab" --help >/dev/null
+          "$RUNNER_TEMP/bin/tastelab" serve --no-open --port 4199 --strict-port &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            curl --fail --silent http://127.0.0.1:4199/api/rounds/latest >/dev/null && exit 0
+            sleep 1
+          done
+          exit 1
