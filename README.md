@@ -36,9 +36,48 @@ cargo install --git https://github.com/PostHog/tastelab
 
 ## Connect an MCP client
 
-### Stdio mode (recommended)
+When the agent calls `create_round`, TasteLab starts a local web server on `127.0.0.1:4179` and opens your browser. If port `4179` is busy, TasteLab selects the next open port. Pass `--no-open` to stop automatic browser opening.
 
-Add TasteLab to your MCP client configuration (for example, `opencode.json` or `opencode.jsonc`):
+### Claude Code
+
+Run the CLI command:
+
+```bash
+claude mcp add --transport stdio tastelab -- tastelab mcp
+```
+
+To share the configuration in a repository, add `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tastelab": {
+      "command": "tastelab",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Codex
+
+Run the CLI command:
+
+```bash
+codex mcp add tastelab -- tastelab mcp
+```
+
+Or add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.tastelab]
+command = "tastelab"
+args = ["mcp"]
+```
+
+### OpenCode
+
+Add TasteLab to `~/.config/opencode/opencode.jsonc` or a project `opencode.json`:
 
 ```json
 {
@@ -51,17 +90,45 @@ Add TasteLab to your MCP client configuration (for example, `opencode.json` or `
 }
 ```
 
-When the agent calls `create_round`, TasteLab starts a local web server on `127.0.0.1:4179` and opens your browser. If port `4179` is busy, TasteLab selects the next open port. Pass `--no-open` to stop automatic browser opening.
+### Pi
+
+Add TasteLab to `~/.pi/agent/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tastelab": {
+      "command": "tastelab",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Cursor
+
+Add TasteLab to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tastelab": {
+      "command": "tastelab",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ### Persistent HTTP daemon
 
-Run one shared server across multiple agent sessions:
+To share one browser tab across multiple agent sessions, start the HTTP server:
 
 ```bash
 tastelab serve --port 4179
 ```
 
-The web interface runs at `http://127.0.0.1:4179`. The Streamable HTTP MCP endpoint runs at `http://127.0.0.1:4179/mcp`.
+The web interface runs at `http://127.0.0.1:4179`. The Streamable HTTP MCP endpoint runs at `http://127.0.0.1:4179/mcp`. Point any Streamable HTTP MCP client to that URL.
 
 ## MCP tools
 
