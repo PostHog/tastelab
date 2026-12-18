@@ -561,6 +561,14 @@
     } else if (item.kind === 'pair' && item.pair) {
       const grid = document.createElement('div');
       grid.className = 'pair-grid';
+      const buttons = new Map();
+      function updatePreference() {
+        for (const [key, button] of buttons) {
+          const selected = fb.preferred_variant === key;
+          button.classList.toggle('selected', selected);
+          button.setAttribute('aria-pressed', String(selected));
+        }
+      }
       [
         { side: 'left', key: 'left', label: item.pair.left_label, btnText: 'Prefer A' },
         { side: 'right', key: 'right', label: item.pair.right_label, btnText: 'Prefer B' },
@@ -573,11 +581,12 @@
         span.textContent = col.label;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `btn btn-xs prefer-btn${fb.preferred_variant === col.key ? ' selected' : ''}`;
+        btn.className = 'btn btn-xs prefer-btn';
+        buttons.set(col.key, btn);
         btn.textContent = col.btnText;
         btn.addEventListener('click', () => {
           fb.preferred_variant = fb.preferred_variant === col.key ? null : col.key;
-          renderSketchStage(item);
+          updatePreference();
           scheduleDraftSave();
         });
         header.append(span, btn);
@@ -585,6 +594,7 @@
         card.append(header, iframe);
         grid.appendChild(card);
       });
+      updatePreference();
       els.renderContainer.appendChild(grid);
     } else if (item.kind === 'copy') {
       const grid = document.createElement('div');
