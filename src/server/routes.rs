@@ -16,7 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::{
     server::{AppState, SseClientGuard, SseEvent, WebAssets},
     theme::wrap_sketch_html,
-    types::{FeedbackStatus, Round, RoundFeedback},
+    types::{BatchFeedback, NextAction, Session, SessionStatus},
 };
 
 fn embedded_asset(path: &str, content_type: &'static str) -> Response {
@@ -47,6 +47,10 @@ pub async fn styles_css_handler() -> Response {
     embedded_asset("styles.css", "text/css; charset=utf-8")
 }
 
+pub async fn quill_css_handler() -> Response {
+    embedded_asset("quill.css", "text/css; charset=utf-8")
+}
+
 pub async fn sse_handler(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -73,89 +77,88 @@ pub async fn sse_handler(
 }
 
 #[derive(Serialize)]
-pub struct RoundResponse {
-    pub round: Option<Round>,
-    pub feedback: Option<RoundFeedback>,
+pub struct SessionResponse {
+    pub session: Option<Session>,
+    pub feedbacks: Vec<BatchFeedback>,
     pub status: &'static str,
 }
 
-fn status_label(status: FeedbackStatus) -> &'static str {
+fn status_label(status: SessionStatus) -> &'static str {
     match status {
-        FeedbackStatus::Pending => "pending",
-        FeedbackStatus::Submitted => "submitted",
+        SessionStatus::Pending => "pending",
+        SessionStatus::Generating => "generating",
+        SessionStatus::Finished => "finished",
     }
 }
 
-pub async fn latest_round_handler(
+pub async fn latest_session_handler(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<RoundResponse>, (StatusCode, String)> {
-    let latest_id = state.latest_round_id.read().ok().and_then(|g| g.clone());
-    let round_and_dir = if let Some(id) = latest_id {
-        let dir = state.project_for_round(&id);
-        let round = state
+) -> Result<Json<SessionResponse>, (StatusCode, String)> {
+    let latest_id = state.latest_session_id.read().ok().and_then(|g| g.clone());
+    let session_and_dir = if let Some(id) = latest_id {
+        let dir = state.project_for_session(&id);
+        let session = state
             .storage
-            .load_round(&dir, &id)
+            .load_session(&dir, &id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        round.map(|r| (r, dir))
+        session.map(|s| (s, dir))
     } else {
         let dir = state.active_project();
-        let round = state
+        let session = state
             .storage
-            .load_latest_round(&dir)
+            .load_latest_session(&dir)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        round.map(|r| (r, dir))
+        session.map(|s| (s, dir))
     };
 
-    let Some((round, dir)) = round_and_dir else {
-        return Ok(Json(RoundResponse {
-            round: None,
-            feedback: None,
+    let Some((session, dir)) = session_and_dir else {
+        return Ok(Json(SessionResponse {
+            session: None,
+            feedbacks: Vec::new(),
             status: "idle",
         }));
     };
 
-    let loaded_fb = state
+    let feedbacks = state
         .storage
-        .load_feedback(&dir, &round.id)
+        .load_all_feedback(&dir, &session)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let status = state
+        .storage
+        .derive_session_status(&dir, &session)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let (status, feedback) = match loaded_fb {
-        Some((st, fb)) => (status_label(st), Some(fb)),
-        None => ("pending", None),
-    };
-
-    Ok(Json(RoundResponse {
-        round: Some(round),
-        feedback,
-        status,
+    Ok(Json(SessionResponse {
+        session: Some(session),
+        feedbacks,
+        status: status_label(status),
     }))
 }
 
-pub async fn get_round_handler(
+pub async fn get_session_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<RoundResponse>, (StatusCode, String)> {
-    let dir = state.project_for_round(&id);
-    let round = state
+) -> Result<Json<SessionResponse>, (StatusCode, String)> {
+    let dir = state.project_for_session(&id);
+    let session = state
         .storage
-        .load_round(&dir, &id)
+        .load_session(&dir, &id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("round '{id}' not found")))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("session '{id}' not found")))?;
 
-    let loaded_fb = state
+    let feedbacks = state
         .storage
-        .load_feedback(&dir, &id)
+        .load_all_feedback(&dir, &session)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let status = state
+        .storage
+        .derive_session_status(&dir, &session)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let (status, feedback) = match loaded_fb {
-        Some((st, fb)) => (status_label(st), Some(fb)),
-        None => ("pending", None),
-    };
-
-    Ok(Json(RoundResponse {
-        round: Some(round),
-        feedback,
-        status,
+    Ok(Json(SessionResponse {
+        session: Some(session),
+        feedbacks,
+        status: status_label(status),
     }))
 }
 
@@ -167,18 +170,18 @@ pub struct SketchQuery {
 
 pub async fn get_sketch_handler(
     State(state): State<Arc<AppState>>,
-    Path((id, item_id)): Path<(String, String)>,
+    Path((id, batch_index, item_id)): Path<(String, usize, String)>,
     Query(query): Query<SketchQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let dir = state.project_for_round(&id);
+    let dir = state.project_for_session(&id);
     let raw_html = state
         .storage
-        .load_sketch_html(&dir, &id, &item_id, query.side.as_deref())
+        .load_sketch_html(&dir, &id, batch_index, &item_id, query.side.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                format!("sketch '{item_id}' in round '{id}' not found"),
+                format!("sketch '{item_id}' in session '{id}' batch {batch_index} not found"),
             )
         })?;
 
@@ -200,17 +203,17 @@ pub async fn get_sketch_handler(
 
 pub async fn get_drawing_handler(
     State(state): State<Arc<AppState>>,
-    Path((id, item_id)): Path<(String, String)>,
+    Path((id, batch_index, item_id)): Path<(String, usize, String)>,
 ) -> Result<Response, (StatusCode, String)> {
-    let dir = state.project_for_round(&id);
+    let dir = state.project_for_session(&id);
     let bytes = state
         .storage
-        .load_drawing(&dir, &id, &item_id)
+        .load_drawing(&dir, &id, batch_index, &item_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                format!("drawing '{item_id}' in round '{id}' not found"),
+                format!("drawing '{item_id}' in session '{id}' batch {batch_index} not found"),
             )
         })?;
 
@@ -233,11 +236,12 @@ pub struct OkResponse {
 
 pub async fn save_feedback_handler(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(mut payload): Json<RoundFeedback>,
+    Path((id, batch_index)): Path<(String, usize)>,
+    Json(mut payload): Json<BatchFeedback>,
 ) -> Result<Json<OkResponse>, (StatusCode, String)> {
-    payload.round_id = id.clone();
-    let dir = state.project_for_round(&id);
+    payload.session_id = id.clone();
+    payload.batch_index = batch_index;
+    let dir = state.project_for_session(&id);
     state
         .storage
         .save_draft_feedback(&dir, payload)
@@ -245,22 +249,133 @@ pub async fn save_feedback_handler(
     Ok(Json(OkResponse { ok: true }))
 }
 
-pub async fn submit_round_handler(
+pub async fn submit_batch_handler(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(mut payload): Json<RoundFeedback>,
+    Path((id, batch_index)): Path<(String, usize)>,
+    Json(mut payload): Json<BatchFeedback>,
 ) -> Result<Json<OkResponse>, (StatusCode, String)> {
-    payload.round_id = id.clone();
-    let dir = state.project_for_round(&id);
+    payload.session_id = id.clone();
+    payload.batch_index = batch_index;
+    let dir = state.project_for_session(&id);
     let finalized = state
         .storage
         .submit_feedback(&dir, payload)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    let action = finalized.action;
     state.complete_waiter(&id, finalized);
-    let _ = state
-        .events_tx
-        .send(SseEvent::RoundSubmitted { round_id: id });
+    let _ = state.events_tx.send(SseEvent::BatchSubmitted {
+        session_id: id,
+        batch_index,
+        action,
+    });
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+#[derive(Deserialize)]
+pub struct BranchRequest {
+    #[serde(default)]
+    pub branch_from: Option<usize>,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub async fn branch_session_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<BranchRequest>,
+) -> Result<Json<OkResponse>, (StatusCode, String)> {
+    let dir = state.project_for_session(&id);
+    let session = state
+        .storage
+        .load_session(&dir, &id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("session '{id}' not found")))?;
+
+    if let Some(target) = body.branch_from
+        && !session.batches.iter().any(|b| b.index == target)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("checkpoint step {target} not found in session '{id}'"),
+        ));
+    }
+
+    let latest_index = session
+        .batches
+        .last()
+        .map(|b| b.index)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "session has no batches".to_string()))?;
+
+    let mut fb = state
+        .storage
+        .load_batch_feedback(&dir, &id, latest_index)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .unwrap_or(BatchFeedback {
+            session_id: id.clone(),
+            batch_index: latest_index,
+            submitted_at: String::new(),
+            action: None,
+            branch_from: None,
+            trend: None,
+            overall_note: String::new(),
+            items: Vec::new(),
+        });
+
+    fb.action = Some(NextAction::Branch);
+    fb.branch_from = body.branch_from;
+    fb.overall_note = body.note;
+
+    let finalized = state
+        .storage
+        .submit_feedback(&dir, fb)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    state.complete_waiter(&id, finalized);
+    let _ = state.events_tx.send(SseEvent::BatchSubmitted {
+        session_id: id,
+        batch_index: latest_index,
+        action: Some(NextAction::Branch),
+    });
+
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[derive(Serialize)]
+pub struct TelemetryResponse {
+    /// None: not asked yet. Always Some(false) when the environment opts out.
+    pub consent: Option<bool>,
+    pub anon_id: String,
+    pub app_version: &'static str,
+    pub disabled_by_env: bool,
+}
+
+fn telemetry_response() -> TelemetryResponse {
+    let settings = crate::telemetry::load();
+    let disabled = crate::telemetry::disabled_by_env();
+    TelemetryResponse {
+        consent: if disabled { Some(false) } else { settings.consent },
+        anon_id: settings.anon_id,
+        app_version: env!("CARGO_PKG_VERSION"),
+        disabled_by_env: disabled,
+    }
+}
+
+pub async fn get_telemetry_handler() -> Json<TelemetryResponse> {
+    Json(telemetry_response())
+}
+
+#[derive(Deserialize)]
+pub struct TelemetryConsent {
+    pub consent: bool,
+}
+
+pub async fn set_telemetry_handler(
+    Json(body): Json<TelemetryConsent>,
+) -> Result<Json<TelemetryResponse>, (StatusCode, String)> {
+    let mut settings = crate::telemetry::load();
+    settings.consent = Some(body.consent);
+    crate::telemetry::save(&settings).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(telemetry_response()))
 }

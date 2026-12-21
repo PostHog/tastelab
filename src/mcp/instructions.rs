@@ -1,16 +1,15 @@
-pub const SERVER_INSTRUCTIONS: &str = r#"TasteLab calibrates visual direction, animation feel, UI copy, and product framing with the human in a live browser before you write production framework code.
+pub const SERVER_INSTRUCTIONS: &str = r#"tastelab runs a fast, open-ended, single-screen calibration session in the browser so you and the human can hill-climb toward a UI they enjoy before you write production framework code.
 
-Workflow:
-1. Choose the right mix of items in `create_round` (1-12 items; 4-6 recommended):
-   - Use `kind: "question"` to build a shared language before or alongside sketches:
-     - `response.kind: "text"` — ask for product references, URLs, anti-references, or what a flow should feel like.
-     - `response.kind: "single_select"` or `"multi_select"` — ask opinions or trade-off choices with `response.options` (the UI always lets the user write a custom answer too).
-     - `response.kind: "spectrum"` — calibrate a 1-5 axis with `response.spectrum` (`left_label` <-> `right_label`, e.g. "Dense & technical" <-> "Airy & editorial").
-     - `response.kind: "sketch"` — give the user a drawing canvas (with optional image paste/upload to annotate screenshots) to sketch a rough wireframe, layout, or flow; the PNG is returned directly as an image in the tool result so you can read it visually.
-   - Use `kind: "ui"` / `"animation"` for self-contained HTML/CSS/JS sketches using CSS custom properties (`var(--background)`, `var(--foreground)`, `var(--primary)`, `var(--primary-foreground)`, `var(--border)`, `var(--card)`, `var(--muted)`, `var(--muted-foreground)`, `var(--radius)`). Add `data-copy-slot="<slot_id>"` (and optional `data-copy-label="<Label>"`) on key headlines, body copy, and buttons so the user can edit copy inline.
-   - Use `kind: "copy"` with 2-3 `copy_variants` for copy tone/voice exploration, `kind: "pair"` for direct A/B comparisons, or `kind: "url"` for localhost previews.
-2. Avoid local minima:
-   - On open-ended surfaces (onboarding, landing pages, new workflows), diverge first: combine 1-2 `question` items (references, trade-offs, spectrums, or a sketch canvas) with 3-4 *structurally different* paradigms — not 5 minor tweaks of the same layout or card.
-   - If a round returns `direction: "rethink"`, or most items are `reject`/`maybe`, DO NOT iterate on the same layout. Step back: either run a `question`-heavy round asking for references, a rough sketch, and what felt off, or pitch genuinely orthogonal concepts.
-3. `create_round` blocks until the user clicks Submit in the browser and returns `direction` (`on_track`, `refine`, `rethink`), verdicts, tags, notes, `answer`/`selected_options`/`spectrum_value`, any drawn PNG sketch images, and exact `before -> after` copy diffs. If a client timeout interrupts `create_round`, recover with `get_feedback(round_id)`.
-4. Implement the winning direction in the repository's real UI framework."#;
+Loop workflow:
+1. Prefer **1 focused item per `present_batch`** (1 question, 1 sketch, 1 A/B `pair`, 1 `copy` set, or 1 `sketch` canvas) so each step fits on a single screen and advances in one click. Use 2-3 items only when direct comparison requires it.
+2. Show, don't ask: if the options can be drawn, send them as a `pair` or `ui` sketch, not a `question` listing them in words. Use `kind: "question"` only for things that cannot be shown (audience, references, constraints). Start wide with a bold `pair` of two structurally different paradigms, not minor tweaks of one card.
+3. `present_batch` blocks until the human clicks an action and returns `action`:
+   - `action: "continue"` — **immediately** call `present_batch` again with the same `session_id`, a short 1-line `note` explaining what you adapted, and the next item. Do NOT stop to chat in the terminal between steps; keep the browser loop flowing.
+   - `action: "pivot"` — **immediately** call `present_batch` with the same `session_id` to escape the local minimum: zoom out to rough, low-fidelity structural wireframes (simple boxes, zero visual polish) of a completely different layout or interaction metaphor, or ask a high-level reference / `sketch` question.
+   - `action: "branch"` — the user rolled back to checkpoint `branch_from` (or `null` to start over from scratch). Ignore abandoned branches outside `active_lineage` and **immediately** call `present_batch` with `session_id` and `parent_index` (`branch_from`, or `0` for a fresh root branch).
+   - `action: "diagnose"` — the user dislikes the step but cannot say why. Do NOT guess a fix. **Immediately** call `present_batch` with 3-5 `kind: "pair"` items that each vary exactly ONE dimension of the current step in two opposite directions (layout, density, color, typography, motion, copy tone, concept). Name the dimension in each title. Neither = that dimension is fine.
+   - `trend` (`warmer` | `same` | `colder`) — the user's gut sense of this step versus the previous one. Warmer: keep going. Colder: undo the last move. Same: change something bolder.
+   - `action: "finish"` — exit the loop and implement the winning direction in the repository's real UI framework.
+4. Pay close attention to `pin_comments` (exact `x_pct`, `y_pct`, clicked DOM `target`, and user comment pinned onto a sketch), `copy_edits` (`before -> after`), and any returned PNG sketch images.
+5. For `ui` / `animation` / `pair` HTML: design sketches to fit cleanly inside a viewport without requiring vertical scrolling, use CSS custom properties (`var(--background)`, `var(--foreground)`, `var(--primary)`, `var(--primary-foreground)`, `var(--border)`, `var(--card)`, `var(--muted)`, `var(--muted-foreground)`, `var(--radius)`), and add `data-copy-slot="<slot_id>"` on key headlines/buttons.
+6. If a client timeout interrupts `present_batch`, recover with `get_session(session_id)`."#;

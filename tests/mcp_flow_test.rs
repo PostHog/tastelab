@@ -10,12 +10,12 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use tastelab::{
-    mcp::{CreateRoundOutput, GetFeedbackOutput},
+    mcp::{GetSessionOutput, PresentBatchOutput},
     server::{AppState, bind_loopback, build_router},
     storage::Storage,
     types::{
-        CopyEditDiff, CreateRoundStatus, FeedbackStatus, ItemFeedback, QuickTag, RoundDirection,
-        RoundFeedback, Verdict,
+        BatchFeedback, CopyEditDiff, ItemFeedback, NextAction, PinComment, PresentBatchStatus,
+        QuickTag, SessionStatus, Trend, Verdict,
     },
 };
 
@@ -74,12 +74,47 @@ fn extract_tool_json<T: serde::de::DeserializeOwned>(res: &rmcp::model::CallTool
     serde_json::from_str(text).unwrap()
 }
 
+fn empty_item(item_id: &str) -> ItemFeedback {
+    ItemFeedback {
+        item_id: item_id.into(),
+        verdict: None,
+        preferred_variant: None,
+        tags: vec![],
+        note: String::new(),
+        copy_edits: vec![],
+        pin_comments: vec![],
+        selected_options: vec![],
+        spectrum_value: None,
+        answer: String::new(),
+        sketch_image_path: None,
+        sketch_data_url: None,
+    }
+}
+
+async fn wait_for_batch(http: &reqwest::Client, base_url: &str, expected_batch: usize) -> String {
+    loop {
+        let resp: serde_json::Value = http
+            .get(format!("{base_url}/api/sessions/latest"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(id) = resp["session"]["id"].as_str()
+            && resp["session"]["batches"].as_array().map(|a| a.len()) == Some(expected_batch)
+        {
+            return id.to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
-async fn create_round_blocks_until_http_submit_and_returns_structured_feedback() {
+async fn multi_step_session_hillclimbs_from_question_to_finished_sketch() {
     let harness = spawn_harness().await;
     let http = reqwest::Client::new();
 
-    // Verify Gallery UI is served and enforces strict sandbox="allow-scripts" (never allow-same-origin)
     let app_js = http
         .get(format!("{}/app.js", harness.base_url))
         .send()
@@ -88,84 +123,167 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
         .text()
         .await
         .unwrap();
-    assert!(app_js.contains("setAttribute('sandbox', 'allow-scripts')"));
+    assert!(app_js.contains("sandbox: 'allow-scripts'"));
     assert!(!app_js.contains("allow-same-origin"));
 
     let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
     let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
 
-    let args = json!({
-        "title": "Onboarding Header & Copy",
-        "goal": "Pick layout density and headline tone",
+    // Step 1: calibration question + sketchpad
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let step1_args = json!({
+        "title": "Onboarding Flow",
+        "goal": "Hill-climb toward a fast, technical onboarding page",
         "project_dir": harness.project_dir.path().to_string_lossy(),
         "items": [
             {
-                "id": "sketch-ui",
-                "kind": "ui",
-                "category": "Header",
-                "title": "Monochrome Technical Banner",
-                "question": "Does this hierarchy read cleanly?",
-                "html": "<header><h1 data-copy-slot=\"hero_title\" data-copy-label=\"Hero Title\">Supercharge your AI workflow</h1></header>"
+                "id": "refs",
+                "kind": "question",
+                "title": "References",
+                "question": "Which onboarding flows felt great?",
+                "response": { "kind": "text", "placeholder": "e.g. Linear" }
             },
             {
-                "id": "sketch-copy",
-                "kind": "copy",
-                "category": "Voice",
-                "title": "Empty State Copy",
-                "question": "Which voice fits?",
-                "copy_variants": [
-                    {
-                        "id": "direct",
-                        "label": "Direct",
-                        "slots": [
-                            { "id": "cta", "label": "CTA", "text": "Create round" }
-                        ]
-                    },
-                    {
-                        "id": "verbose",
-                        "label": "Verbose",
-                        "slots": [
-                            { "id": "cta", "label": "CTA", "text": "Click here to start a brand new round" }
-                        ]
-                    }
-                ]
+                "id": "wireframe",
+                "kind": "question",
+                "title": "Rough layout",
+                "question": "Sketch what you picture",
+                "response": { "kind": "sketch" }
             }
         ]
     });
 
-    let create_fut = tokio::spawn({
+    let step1_fut = tokio::spawn({
         let peer = mcp_client.peer().clone();
         async move {
             peer.call_tool(
-                CallToolRequestParams::new("create_round")
-                    .with_arguments(args.as_object().unwrap().clone()),
+                CallToolRequestParams::new("present_batch")
+                    .with_arguments(step1_args.as_object().unwrap().clone()),
             )
             .await
             .unwrap()
         }
     });
 
-    // Poll /api/rounds/latest until the round is persisted and waiting
-    let round_id = loop {
-        let resp: serde_json::Value = http
-            .get(format!("{}/api/rounds/latest", harness.base_url))
-            .send()
+    let session_id = wait_for_batch(&http, &harness.base_url, 1).await;
+
+    // Reject non-PNG sketch data
+    let bad = http
+        .post(format!(
+            "{}/api/sessions/{session_id}/batches/1/feedback",
+            harness.base_url
+        ))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 1,
+            submitted_at: String::new(),
+            action: None,
+            branch_from: None,
+            trend: None,
+            overall_note: String::new(),
+            items: vec![ItemFeedback {
+                sketch_data_url: Some("data:image/png;base64,bm90LWEtcG5n".into()),
+                ..empty_item("wireframe")
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Submit step 1 with action = continue
+    let submit1 = http
+        .post(format!(
+            "{}/api/sessions/{session_id}/batches/1/submit",
+            harness.base_url
+        ))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 1,
+            submitted_at: String::new(),
+            action: Some(NextAction::Continue),
+            branch_from: None,
+            trend: None,
+            overall_note: "Skip multi-step wizard".into(),
+            items: vec![
+                ItemFeedback {
+                    answer: "Linear setup".into(),
+                    ..empty_item("refs")
+                },
+                ItemFeedback {
+                    answer: "Split screen".into(),
+                    sketch_data_url: Some(format!("data:image/png;base64,{TINY_PNG_B64}")),
+                    ..empty_item("wireframe")
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(submit1.status().is_success());
+
+    let step1_res = tokio::time::timeout(Duration::from_secs(3), step1_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    let step1_out: PresentBatchOutput = extract_tool_json(&step1_res);
+    assert_eq!(step1_out.session_id, session_id);
+    assert_eq!(step1_out.batch_index, 1);
+    assert_eq!(step1_out.status, PresentBatchStatus::Submitted);
+    assert_eq!(step1_out.action, Some(NextAction::Continue));
+
+    let img = step1_res
+        .content
+        .iter()
+        .find_map(|c| c.as_image())
+        .expect("PNG sketch should be returned as MCP ImageContent");
+    assert_eq!(img.mime_type, "image/png");
+    assert_eq!(img.data, TINY_PNG_B64);
+
+    // Session status between batches is "generating"
+    let mid_state: serde_json::Value = http
+        .get(format!("{}/api/sessions/{session_id}", harness.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mid_state["status"], "generating");
+
+    // Step 2: agent pushes UI sketch into the SAME session_id
+    let step2_args = json!({
+        "session_id": session_id,
+        "note": "Built a split-screen setup inspired by Linear and your sketch",
+        "items": [{
+            "id": "split-ui",
+            "kind": "ui",
+            "title": "Split-Screen Setup",
+            "question": "Ready to build this?",
+            "html": "<h1 data-copy-slot=\"title\">Welcome</h1>"
+        }]
+    });
+
+    let step2_fut = tokio::spawn({
+        let peer = mcp_client.peer().clone();
+        async move {
+            peer.call_tool(
+                CallToolRequestParams::new("present_batch")
+                    .with_arguments(step2_args.as_object().unwrap().clone()),
+            )
             .await
             .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if let Some(id) = resp["round"]["id"].as_str() {
-            assert_eq!(resp["status"], "pending");
-            break id.to_string();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    });
 
-    // Verify sketch wrapper endpoint works
+    let same_id = wait_for_batch(&http, &harness.base_url, 2).await;
+    assert_eq!(same_id, session_id);
+
+    // Verify sketch wrapper serves batch 2 HTML
     let sketch_html = http
         .get(format!(
-            "{}/api/rounds/{round_id}/sketches/sketch-ui?theme=dark",
+            "{}/api/sessions/{session_id}/batches/2/sketches/split-ui?theme=dark",
             harness.base_url
         ))
         .send()
@@ -175,96 +293,99 @@ async fn create_round_blocks_until_http_submit_and_returns_structured_feedback()
         .await
         .unwrap();
     assert!(sketch_html.contains("data-theme=\"dark\""));
-    assert!(sketch_html.contains("data-copy-slot=\"hero_title\""));
+    assert!(sketch_html.contains("data-copy-slot=\"title\""));
+    assert!(sketch_html.contains("tastelab:pin_click"));
 
-    // Submit structured feedback over HTTP
-    let submitted_payload = RoundFeedback {
-        round_id: round_id.clone(),
-        submitted_at: String::new(),
-        direction: Some(RoundDirection::OnTrack),
-        overall_note: "Use monochrome banner with Direct CTA".into(),
-        items: vec![
-            ItemFeedback {
-                item_id: "sketch-ui".into(),
+    // User clicks "Done — build this" (finish) with inline copy edit + spatial pin comment
+    let submit2 = http
+        .post(format!(
+            "{}/api/sessions/{session_id}/batches/2/submit",
+            harness.base_url
+        ))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 2,
+            submitted_at: String::new(),
+            action: Some(NextAction::Finish),
+            branch_from: None,
+            trend: None,
+            overall_note: "Ship it".into(),
+            items: vec![ItemFeedback {
                 verdict: Some(Verdict::Accept),
-                preferred_variant: None,
                 tags: vec![QuickTag::AiSlop],
-                note: "Layout is great; scrubbed the buzzword in the headline".into(),
                 copy_edits: vec![CopyEditDiff {
                     variant_id: None,
-                    slot_id: "hero_title".into(),
-                    label: "Hero Title".into(),
-                    before: "Supercharge your AI workflow".into(),
-                    after: "Calibrate UI before writing code".into(),
+                    slot_id: "title".into(),
+                    label: "Title".into(),
+                    before: "Welcome".into(),
+                    after: "Connect your repo".into(),
                 }],
-                selected_options: vec![],
-                spectrum_value: None,
-                answer: String::new(),
-                sketch_image_path: None,
-                sketch_data_url: None,
-            },
-            ItemFeedback {
-                item_id: "sketch-copy".into(),
-                verdict: Some(Verdict::Accept),
-                preferred_variant: Some("direct".into()),
-                tags: vec![],
-                note: String::new(),
-                copy_edits: vec![],
-                selected_options: vec![],
-                spectrum_value: None,
-                answer: String::new(),
-                sketch_image_path: None,
-                sketch_data_url: None,
-            },
-        ],
-    };
-
-    let submit_res = http
-        .post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
-        .json(&submitted_payload)
+                pin_comments: vec![PinComment {
+                    x_pct: 72,
+                    y_pct: 18,
+                    side: None,
+                    target: Some("h1[data-copy-slot=\"title\"]: \"Welcome\"".into()),
+                    comment: "Make this tighter and align left".into(),
+                }],
+                ..empty_item("split-ui")
+            }],
+        })
         .send()
         .await
         .unwrap();
-    assert!(submit_res.status().is_success());
+    assert!(submit2.status().is_success());
 
-    // Assert blocking create_round unblocks with exact feedback
-    let tool_res = tokio::time::timeout(Duration::from_secs(3), create_fut)
+    let step2_res = tokio::time::timeout(Duration::from_secs(3), step2_fut)
         .await
-        .expect("create_round should unblock immediately on submit")
+        .unwrap()
         .unwrap();
-    let output: CreateRoundOutput = extract_tool_json(&tool_res);
-
-    assert_eq!(output.round_id, round_id);
-    assert_eq!(output.status, CreateRoundStatus::Submitted);
-    let fb = output.feedback.expect("feedback present");
-    assert_eq!(fb.overall_note, "Use monochrome banner with Direct CTA");
-    assert_eq!(fb.items[0].verdict, Some(Verdict::Accept));
-    assert_eq!(fb.items[0].tags, vec![QuickTag::AiSlop]);
+    let step2_out: PresentBatchOutput = extract_tool_json(&step2_res);
+    assert_eq!(step2_out.batch_index, 2);
+    assert_eq!(step2_out.action, Some(NextAction::Finish));
+    let step2_fb = step2_out.feedback.unwrap();
+    assert_eq!(step2_fb.items[0].copy_edits[0].after, "Connect your repo");
+    assert_eq!(step2_fb.items[0].pin_comments.len(), 1);
+    assert_eq!(step2_fb.items[0].pin_comments[0].x_pct, 72);
     assert_eq!(
-        fb.items[0].copy_edits[0].after,
-        "Calibrate UI before writing code"
+        step2_fb.items[0].pin_comments[0].comment,
+        "Make this tighter and align left"
     );
-    assert_eq!(fb.items[1].preferred_variant.as_deref(), Some("direct"));
+
+    // get_session returns full history and finished status
+    let sess_res = mcp_client
+        .call_tool(
+            CallToolRequestParams::new("get_session").with_arguments(
+                json!({ "session_id": session_id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let sess_out: GetSessionOutput = extract_tool_json(&sess_res);
+    assert_eq!(sess_out.status, SessionStatus::Finished);
+    assert_eq!(sess_out.latest_batch_index, 2);
+    assert_eq!(sess_out.feedbacks.len(), 2);
 
     let _ = mcp_client.cancel().await;
     harness.shutdown.cancel();
 }
 
 #[tokio::test]
-async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters() {
+async fn timeout_fallback_recovers_via_get_session_and_shutdown_cancels_waiters() {
     let harness = spawn_harness().await;
     let http = reqwest::Client::new();
 
     let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
     let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
 
-    // 1. Trigger 1-second timeout on create_round
     let timeout_res = mcp_client
         .call_tool(
-            CallToolRequestParams::new("create_round").with_arguments(
+            CallToolRequestParams::new("present_batch").with_arguments(
                 json!({
-                    "title": "Timeout Recovery Round",
-                    "goal": "Verify late browser submit is recoverable via get_feedback",
+                    "title": "Timeout Recovery",
+                    "goal": "Verify late browser submit is recoverable via get_session",
                     "timeout_secs": 1,
                     "items": [{
                         "id": "item-1",
@@ -282,59 +403,36 @@ async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters
         .await
         .unwrap();
 
-    let timed_out: CreateRoundOutput = extract_tool_json(&timeout_res);
-    assert_eq!(timed_out.status, CreateRoundStatus::TimedOut);
+    let timed_out: PresentBatchOutput = extract_tool_json(&timeout_res);
+    assert_eq!(timed_out.status, PresentBatchStatus::TimedOut);
     assert!(timed_out.feedback.is_none());
 
-    // Before user submits, get_feedback reports pending
-    let pending_res = mcp_client
-        .call_tool(
-            CallToolRequestParams::new("get_feedback").with_arguments(
-                json!({ "round_id": timed_out.round_id })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .unwrap();
-    let pending_out: GetFeedbackOutput = extract_tool_json(&pending_res);
-    assert_eq!(pending_out.status, FeedbackStatus::Pending);
-
-    // User submits late in the browser while HTTP server stays alive
-    let late_fb = RoundFeedback {
-        round_id: timed_out.round_id.clone(),
-        submitted_at: String::new(),
-        direction: Some(RoundDirection::Refine),
-        overall_note: "Submitted after agent timeout".into(),
-        items: vec![ItemFeedback {
-            item_id: "item-1".into(),
-            verdict: Some(Verdict::Maybe),
-            preferred_variant: None,
-            tags: vec![QuickTag::TooGeneric],
-            note: "Add stronger contrast".into(),
-            copy_edits: vec![],
-            selected_options: vec![],
-            spectrum_value: None,
-            answer: String::new(),
-            sketch_image_path: None,
-            sketch_data_url: None,
-        }],
-    };
     http.post(format!(
-        "{}/api/rounds/{}/submit",
-        harness.base_url, timed_out.round_id
+        "{}/api/sessions/{}/batches/1/submit",
+        harness.base_url, timed_out.session_id
     ))
-    .json(&late_fb)
+    .json(&BatchFeedback {
+        session_id: timed_out.session_id.clone(),
+        batch_index: 1,
+        submitted_at: String::new(),
+        action: Some(NextAction::Pivot),
+        branch_from: None,
+            trend: None,
+        overall_note: "Try something else".into(),
+        items: vec![ItemFeedback {
+            verdict: Some(Verdict::Reject),
+            tags: vec![QuickTag::TooGeneric],
+            ..empty_item("item-1")
+        }],
+    })
     .send()
     .await
     .unwrap();
 
-    // Agent recovers full feedback via get_feedback
     let recovered_res = mcp_client
         .call_tool(
-            CallToolRequestParams::new("get_feedback").with_arguments(
-                json!({ "round_id": timed_out.round_id })
+            CallToolRequestParams::new("get_session").with_arguments(
+                json!({ "session_id": timed_out.session_id })
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -342,20 +440,17 @@ async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters
         )
         .await
         .unwrap();
-    let recovered: GetFeedbackOutput = extract_tool_json(&recovered_res);
-    assert_eq!(recovered.status, FeedbackStatus::Submitted);
-    let fb = recovered.feedback.unwrap();
-    assert_eq!(fb.overall_note, "Submitted after agent timeout");
-    assert_eq!(fb.items[0].verdict, Some(Verdict::Maybe));
+    let recovered: GetSessionOutput = extract_tool_json(&recovered_res);
+    assert_eq!(recovered.status, SessionStatus::Generating);
+    assert_eq!(recovered.feedbacks[0].action, Some(NextAction::Pivot));
 
-    // 2. Test graceful shutdown cancels a pending waiter cleanly
     let cancel_fut = tokio::spawn({
         let peer = mcp_client.peer().clone();
         async move {
             peer.call_tool(
-                CallToolRequestParams::new("create_round").with_arguments(
+                CallToolRequestParams::new("present_batch").with_arguments(
                     json!({
-                        "title": "Shutdown Round",
+                        "title": "Shutdown Session",
                         "goal": "Test cancellation",
                         "timeout_secs": 60,
                         "items": [{
@@ -379,15 +474,14 @@ async fn timeout_fallback_recovers_via_get_feedback_and_shutdown_cancels_waiters
     harness.state.cancel_all_waiters();
 
     if let Ok(Ok(Ok(res))) = tokio::time::timeout(Duration::from_secs(2), cancel_fut).await {
-        let out: CreateRoundOutput = extract_tool_json(&res);
-        assert_eq!(out.status, CreateRoundStatus::Cancelled);
+        let out: PresentBatchOutput = extract_tool_json(&res);
+        assert_eq!(out.status, PresentBatchStatus::Cancelled);
     }
 }
 
 #[tokio::test]
-async fn duplex_stdio_mcp_transport_works_with_embedded_web_server() {
+async fn duplex_stdio_mcp_transport_exposes_session_tools() {
     let harness = spawn_harness().await;
-    let http = reqwest::Client::new();
 
     let (server_io, client_io) = tokio::io::duplex(16 * 1024);
     let mcp_server = tastelab::mcp::TasteLabMcp::new(harness.state.clone());
@@ -401,86 +495,8 @@ async fn duplex_stdio_mcp_transport_works_with_embedded_web_server() {
     let tools = mcp_client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(names.len(), 2);
-    assert!(names.contains(&"create_round"));
-    assert!(names.contains(&"get_feedback"));
-
-    let create_fut = tokio::spawn({
-        let peer = mcp_client.peer().clone();
-        async move {
-            peer.call_tool(
-                CallToolRequestParams::new("create_round").with_arguments(
-                    json!({
-                        "title": "Stdio Duplex Round",
-                        "goal": "Verify stdio MCP + local HTTP submit",
-                        "items": [{
-                            "id": "pair-1",
-                            "kind": "pair",
-                            "title": "Button Radius",
-                            "question": "Sharp vs pill?",
-                            "pair": {
-                                "left_label": "4px radius",
-                                "left_html": "<button>Save</button>",
-                                "right_label": "999px pill",
-                                "right_html": "<button style='border-radius:999px'>Save</button>"
-                            }
-                        }]
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                ),
-            )
-            .await
-            .unwrap()
-        }
-    });
-
-    let round_id = loop {
-        let resp: serde_json::Value = http
-            .get(format!("{}/api/rounds/latest", harness.base_url))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if let Some(id) = resp["round"]["id"].as_str() {
-            break id.to_string();
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-
-    http.post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
-        .json(&RoundFeedback {
-            round_id: round_id.clone(),
-            submitted_at: String::new(),
-            direction: Some(RoundDirection::OnTrack),
-            overall_note: String::new(),
-            items: vec![ItemFeedback {
-                item_id: "pair-1".into(),
-                verdict: Some(Verdict::Accept),
-                preferred_variant: Some("left".into()),
-                tags: vec![],
-                note: "4px fits technical UI".into(),
-                copy_edits: vec![],
-                selected_options: vec![],
-                spectrum_value: None,
-                answer: String::new(),
-                sketch_image_path: None,
-                sketch_data_url: None,
-            }],
-        })
-        .send()
-        .await
-        .unwrap();
-
-    let res = create_fut.await.unwrap();
-    let out: CreateRoundOutput = extract_tool_json(&res);
-    assert_eq!(out.status, CreateRoundStatus::Submitted);
-    assert_eq!(
-        out.feedback.unwrap().items[0].preferred_variant.as_deref(),
-        Some("left")
-    );
+    assert!(names.contains(&"present_batch"));
+    assert!(names.contains(&"get_session"));
 
     let _ = mcp_client.cancel().await;
     harness.shutdown.cancel();
@@ -500,282 +516,194 @@ async fn bind_loopback_falls_back_when_port_busy_and_honors_strict_port() {
 }
 
 #[tokio::test]
-async fn question_items_and_rethink_direction_roundtrip_over_mcp() {
+async fn cant_say_why_and_colder_trend_steer_the_agent() {
     let harness = spawn_harness().await;
     let http = reqwest::Client::new();
-
     let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
     let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
 
-    let args = json!({
-        "title": "Onboarding Reset",
-        "goal": "Leave the card-wizard local minimum and establish shared references",
-        "items": [
-            {
-                "id": "refs",
-                "kind": "question",
-                "category": "References",
-                "title": "Products you loved",
-                "question": "Which onboarding flows actually felt great to you?",
-                "response": {
-                    "kind": "text",
-                    "placeholder": "Product names, URLs, or what clicked"
-                }
-            },
-            {
-                "id": "paradigm",
-                "kind": "question",
-                "category": "Direction",
-                "title": "Entry paradigm",
-                "question": "What should happen in the first 30 seconds?",
-                "response": {
-                    "kind": "single_select",
-                    "options": [
-                        { "id": "sandbox", "label": "Live interactive sandbox" },
-                        { "id": "cli", "label": "CLI-first with live status" }
-                    ]
-                }
-            },
-            {
-                "id": "density",
-                "kind": "question",
-                "category": "Feel",
-                "title": "Density spectrum",
-                "question": "Where should the page sit?",
-                "response": {
-                    "kind": "spectrum",
-                    "spectrum": { "left_label": "Dense & technical", "right_label": "Airy & editorial" }
-                }
-            }
-        ]
-    });
-
-    let create_fut = tokio::spawn({
+    let fut = tokio::spawn({
         let peer = mcp_client.peer().clone();
         async move {
             peer.call_tool(
-                CallToolRequestParams::new("create_round")
-                    .with_arguments(args.as_object().unwrap().clone()),
+                CallToolRequestParams::new("present_batch").with_arguments(
+                    json!({
+                        "title": "Diagnose",
+                        "goal": "Find what feels off",
+                        "items": [{ "id": "d1", "kind": "ui", "title": "V1", "question": "?", "html": "<div>1</div>" }]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
             )
             .await
             .unwrap()
         }
     });
-
-    let round_id = loop {
-        let resp: serde_json::Value = http
-            .get(format!("{}/api/rounds/latest", harness.base_url))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if let Some(id) = resp["round"]["id"].as_str() {
-            break id.to_string();
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-
-    http.post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
-        .json(&RoundFeedback {
-            round_id: round_id.clone(),
+    let session_id = wait_for_batch(&http, &harness.base_url, 1).await;
+    http.post(format!("{}/api/sessions/{session_id}/batches/1/submit", harness.base_url))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 1,
             submitted_at: String::new(),
-            direction: Some(RoundDirection::Rethink),
-            overall_note: "Drop the multi-step form completely".into(),
-            items: vec![
-                ItemFeedback {
-                    item_id: "refs".into(),
-                    verdict: None,
-                    preferred_variant: None,
-                    tags: vec![],
-                    note: String::new(),
-                    copy_edits: vec![],
-                    selected_options: vec![],
-                    spectrum_value: None,
-                    answer: "Linear setup + Raycast quickstart".into(),
-                    sketch_image_path: None,
-                    sketch_data_url: None,
-                },
-                ItemFeedback {
-                    item_id: "paradigm".into(),
-                    verdict: None,
-                    preferred_variant: None,
-                    tags: vec![],
-                    note: String::new(),
-                    copy_edits: vec![],
-                    selected_options: vec!["sandbox".into()],
-                    spectrum_value: None,
-                    answer: String::new(),
-                    sketch_image_path: None,
-                    sketch_data_url: None,
-                },
-                ItemFeedback {
-                    item_id: "density".into(),
-                    verdict: None,
-                    preferred_variant: None,
-                    tags: vec![],
-                    note: String::new(),
-                    copy_edits: vec![],
-                    selected_options: vec![],
-                    spectrum_value: Some(2),
-                    answer: "Lean technical, not sparse marketing".into(),
-                    sketch_image_path: None,
-                    sketch_data_url: None,
-                },
-            ],
+            action: Some(NextAction::Diagnose),
+            branch_from: None,
+            trend: Some(Trend::Colder),
+            overall_note: String::new(),
+            items: vec![empty_item("d1")],
         })
         .send()
         .await
         .unwrap();
 
-    let res = create_fut.await.unwrap();
-    let out: CreateRoundOutput = extract_tool_json(&res);
-    let fb = out.feedback.unwrap();
-    assert_eq!(fb.direction, Some(RoundDirection::Rethink));
-    assert_eq!(fb.items[0].answer, "Linear setup + Raycast quickstart");
-    assert_eq!(fb.items[1].selected_options, vec!["sandbox"]);
-    assert_eq!(fb.items[2].spectrum_value, Some(2));
+    let out: PresentBatchOutput = extract_tool_json(&fut.await.unwrap());
+    assert_eq!(out.action, Some(NextAction::Diagnose));
+    let hint = out.next_step_hint.unwrap();
+    assert!(hint.contains("COLDER"), "{hint}");
+    assert!(hint.contains("exactly ONE dimension"), "{hint}");
 
     let _ = mcp_client.cancel().await;
     harness.shutdown.cancel();
 }
 
 #[tokio::test]
-async fn sketch_question_persists_png_and_returns_mcp_image_content() {
+async fn decision_tree_branching_and_start_over_from_checkpoint() {
     let harness = spawn_harness().await;
     let http = reqwest::Client::new();
 
     let transport = StreamableHttpClientTransport::from_uri(format!("{}/mcp", harness.base_url));
     let mcp_client = ClientConfig::default().serve(transport).await.unwrap();
 
-    // Minimal valid 1x1 PNG
-    const TINY_PNG_B64: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    let data_url = format!("data:image/png;base64,{TINY_PNG_B64}");
-
-    let args = json!({
-        "title": "Wireframe Sketch",
-        "goal": "Let the user draw the onboarding layout they have in mind",
-        "items": [{
-            "id": "wireframe",
-            "kind": "question",
-            "title": "Rough layout",
-            "question": "Sketch how you picture the first screen",
-            "response": {
-                "kind": "sketch",
-                "placeholder": "Optional note"
-            }
-        }]
-    });
-
-    let create_fut = tokio::spawn({
+    // Step 1 (root)
+    let s1 = tokio::spawn({
         let peer = mcp_client.peer().clone();
         async move {
             peer.call_tool(
-                CallToolRequestParams::new("create_round")
-                    .with_arguments(args.as_object().unwrap().clone()),
+                CallToolRequestParams::new("present_batch").with_arguments(
+                    json!({
+                        "title": "Decision Tree Test",
+                        "goal": "Explore branches",
+                        "items": [{
+                            "id": "i1",
+                            "kind": "ui",
+                            "title": "Root",
+                            "question": "Start?",
+                            "html": "<div>1</div>"
+                        }]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
             )
             .await
             .unwrap()
         }
     });
+    let session_id = wait_for_batch(&http, &harness.base_url, 1).await;
+    http.post(format!("{}/api/sessions/{session_id}/batches/1/submit", harness.base_url))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 1,
+            submitted_at: String::new(),
+            action: Some(NextAction::Continue),
+            branch_from: None,
+            trend: None,
+            overall_note: String::new(),
+            items: vec![empty_item("i1")],
+        })
+        .send()
+        .await
+        .unwrap();
+    let s1_out: PresentBatchOutput = extract_tool_json(&s1.await.unwrap());
+    assert_eq!(s1_out.active_lineage, vec![1]);
 
-    let round_id = loop {
-        let resp: serde_json::Value = http
-            .get(format!("{}/api/rounds/latest", harness.base_url))
-            .send()
+    // Step 2 (child of 1), user dislikes it and branches back to Step 1
+    let s2 = tokio::spawn({
+        let peer = mcp_client.peer().clone();
+        let sid = session_id.clone();
+        async move {
+            peer.call_tool(
+                CallToolRequestParams::new("present_batch").with_arguments(
+                    json!({
+                        "session_id": sid,
+                        "items": [{
+                            "id": "i2",
+                            "kind": "ui",
+                            "title": "Branch A",
+                            "question": "Like A?",
+                            "html": "<div>2</div>"
+                        }]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
             .await
             .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if let Some(id) = resp["round"]["id"].as_str() {
-            break id.to_string();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    });
+    wait_for_batch(&http, &harness.base_url, 2).await;
+    let br_res = http
+        .post(format!("{}/api/sessions/{session_id}/branch", harness.base_url))
+        .json(&json!({ "branch_from": 1, "note": "Try a terminal layout from Step 1" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(br_res.status().is_success());
 
-    // Non-PNG data URL must be rejected
-    let bad_res = http
-        .post(format!("{}/api/rounds/{round_id}/feedback", harness.base_url))
-        .json(&RoundFeedback {
-            round_id: round_id.clone(),
+    let s2_out: PresentBatchOutput = extract_tool_json(&s2.await.unwrap());
+    assert_eq!(s2_out.action, Some(NextAction::Branch));
+    assert_eq!(s2_out.branch_from, Some(1));
+    assert_eq!(s2_out.active_lineage, vec![1]);
+
+    // Step 3 (automatically inherits parent_index = 1 from the branch action!)
+    let s3 = tokio::spawn({
+        let peer = mcp_client.peer().clone();
+        let sid = session_id.clone();
+        async move {
+            peer.call_tool(
+                CallToolRequestParams::new("present_batch").with_arguments(
+                    json!({
+                        "session_id": sid,
+                        "items": [{
+                            "id": "i3",
+                            "kind": "ui",
+                            "title": "Branch B (Terminal)",
+                            "question": "Like B?",
+                            "html": "<div>3</div>"
+                        }]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    wait_for_batch(&http, &harness.base_url, 3).await;
+    http.post(format!("{}/api/sessions/{session_id}/batches/3/submit", harness.base_url))
+        .json(&BatchFeedback {
+            session_id: session_id.clone(),
+            batch_index: 3,
             submitted_at: String::new(),
-            direction: None,
-            overall_note: String::new(),
-            items: vec![ItemFeedback {
-                item_id: "wireframe".into(),
-                verdict: None,
-                preferred_variant: None,
-                tags: vec![],
-                note: String::new(),
-                copy_edits: vec![],
-                selected_options: vec![],
-                spectrum_value: None,
-                answer: String::new(),
-                sketch_image_path: None,
-                sketch_data_url: Some("data:image/png;base64,bm90LWEtcG5n".into()),
-            }],
+            action: Some(NextAction::Finish),
+            branch_from: None,
+            trend: None,
+            overall_note: "Love branch B".into(),
+            items: vec![empty_item("i3")],
         })
         .send()
         .await
         .unwrap();
-    assert_eq!(bad_res.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Valid PNG submits cleanly
-    let ok_res = http
-        .post(format!("{}/api/rounds/{round_id}/submit", harness.base_url))
-        .json(&RoundFeedback {
-            round_id: round_id.clone(),
-            submitted_at: String::new(),
-            direction: Some(RoundDirection::OnTrack),
-            overall_note: String::new(),
-            items: vec![ItemFeedback {
-                item_id: "wireframe".into(),
-                verdict: None,
-                preferred_variant: None,
-                tags: vec![],
-                note: String::new(),
-                copy_edits: vec![],
-                selected_options: vec![],
-                spectrum_value: None,
-                answer: "Sidebar on left, live preview on right".into(),
-                sketch_image_path: None,
-                sketch_data_url: Some(data_url),
-            }],
-        })
-        .send()
-        .await
-        .unwrap();
-    assert!(ok_res.status().is_success());
-
-    // Saved PNG is served back over HTTP for reload hydration
-    let served_png = http
-        .get(format!(
-            "{}/api/rounds/{round_id}/drawings/wireframe",
-            harness.base_url
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert!(served_png.status().is_success());
-    assert_eq!(served_png.headers()["content-type"], "image/png");
-
-    // MCP create_round returns structured JSON + Content::image("image/png")
-    let res = create_fut.await.unwrap();
-    let out: CreateRoundOutput = extract_tool_json(&res);
-    let item_fb = &out.feedback.unwrap().items[0];
-    assert!(item_fb.sketch_image_path.is_some());
-    assert!(item_fb.sketch_data_url.is_none());
-
-    let image_block = res
-        .content
-        .iter()
-        .find_map(|c| c.as_image())
-        .expect("expected MCP ImageContent block in create_round response");
-    assert_eq!(image_block.mime_type, "image/png");
-    assert_eq!(image_block.data, TINY_PNG_B64);
+    let s3_out: PresentBatchOutput = extract_tool_json(&s3.await.unwrap());
+    assert_eq!(s3_out.parent_index, Some(1));
+    assert_eq!(s3_out.active_lineage, vec![1, 3]);
 
     let _ = mcp_client.cancel().await;
     harness.shutdown.cancel();

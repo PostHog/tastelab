@@ -1,148 +1,114 @@
-<!doctype html>
-<html lang="en" data-theme="light">
+<!DOCTYPE html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TasteLab</title>
+  <title>tastelab</title>
+  <link id="favicon" rel="icon" href="">
+  <link rel="stylesheet" href="/quill.css">
   <link rel="stylesheet" href="/styles.css">
+  <script>/* Quill themes by a .dark class; follow the OS setting. */(function(q){function a(){document.documentElement.classList.toggle("dark",q.matches)}a();q.addEventListener("change",a)})(matchMedia("(prefers-color-scheme: dark)"))</script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <span class="wordmark">TasteLab</span>
-      <span class="divider" aria-hidden="true">/</span>
-      <div class="round-heading">
-        <h1 id="round-title" class="round-title">Waiting for round…</h1>
-        <span id="rated-counter" class="rated-counter" hidden>0/0 rated</span>
-      </div>
-    </div>
-    <div class="topbar-actions">
-      <button id="viewport-toggle" class="btn btn-ghost" type="button" title="Toggle Full / Narrow (520px) viewport">
-        Viewport: Full
-      </button>
-      <button id="theme-toggle" class="btn btn-ghost" type="button" title="Toggle Light / Dark theme">
-        Theme: Light
-      </button>
-      <button id="header-submit-btn" class="btn btn-primary" type="button" hidden>
-        Review &amp; Submit
-      </button>
-    </div>
+  <header class="bar">
+    <span class="brand">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <rect x="3" y="7" width="8" height="13" rx="2" fill="currentColor"/>
+        <rect x="13" y="5" width="8" height="13" rx="2" fill="var(--primary)" transform="rotate(6 17 11.5)"/>
+      </svg>
+      tastelab
+    </span>
+    <span id="session-title" class="session-title ph-mask"></span>
+    <span id="step-num" class="step-num"></span>
+    <span class="spacer"></span>
+    <button id="alerts-btn" class="quill-button quill-button--size-default quill-button--variant-link-muted" type="button" hidden>Turn on tab alerts</button>
+    <button id="history-btn" class="quill-button quill-button--size-default quill-button--variant-outline" type="button" hidden>History</button>
   </header>
 
-  <main id="main-root" class="main-root">
-    <section id="empty-state" class="empty-state">
-      <p class="empty-title">No active round yet</p>
-      <p class="empty-sub">Keep this tab open. When your coding agent calls <code>create_round</code>, sketches appear here automatically.</p>
+  <main id="main">
+    <section id="screen-idle" class="screen center" hidden>
+      <h1>No session yet</h1>
+      <p class="muted">Keep this tab open. Steps open here when your coding agent starts a session.</p>
     </section>
 
-    <section id="round-view" class="round-view" hidden>
-      <div class="goal-bar">
-        <span class="goal-label">Goal</span>
-        <p id="round-goal" class="goal-text"></p>
+    <section id="screen-waiting" class="screen center" hidden>
+      <h1 id="waiting-title">The agent is working on the next step</h1>
+      <p id="waiting-sub" class="muted"></p>
+      <p id="waiting-time" class="muted num" aria-live="off"></p>
+    </section>
+
+    <section id="screen-finished" class="screen center" hidden>
+      <h1>The agent is building your pick</h1>
+      <p class="muted">Open History to look at any step again.</p>
+      <button id="copy-summary-btn" class="quill-button quill-button--size-default quill-button--variant-outline" type="button">Copy summary</button>
+    </section>
+
+    <section id="screen-step" class="screen step" hidden>
+      <div id="past-banner" class="past-banner" hidden>
+        <span id="past-text" class="ph-mask"></span>
+        <span class="spacer"></span>
+        <button id="past-latest-btn" class="quill-button quill-button--size-default quill-button--variant-outline" type="button">Back to the current step</button>
+        <button id="past-branch-btn" class="btn-primary quill-button quill-button--size-default quill-button--variant-primary" type="button">Try again from here</button>
       </div>
 
-      <nav id="item-strip" class="item-strip" aria-label="Round items"></nav>
-
-      <div id="item-stage" class="item-stage">
-        <div class="item-meta">
-          <div class="item-meta-top">
-            <span id="item-category" class="item-category" hidden></span>
-            <span id="item-kind-badge" class="item-kind-badge"></span>
-            <button id="replay-btn" class="btn btn-xs btn-ghost" type="button" hidden>Replay</button>
-          </div>
-          <h2 id="item-title" class="item-title"></h2>
-          <p id="item-question" class="item-question"></p>
-        </div>
-
-        <div id="stage-viewport" class="stage-viewport">
-          <div id="render-container" class="render-container"></div>
-        </div>
-
-        <div id="live-diffs" class="live-diffs" hidden></div>
-
-        <div id="feedback-panel" class="feedback-panel">
-          <div class="feedback-row">
-            <div id="verdict-group" class="verdict-group" role="group" aria-label="Verdict">
-              <button type="button" class="btn verdict-btn" data-verdict="accept">
-                <span class="dot dot-accept"></span> Accept <kbd>A</kbd>
-              </button>
-              <button type="button" class="btn verdict-btn" data-verdict="maybe">
-                <span class="dot dot-maybe"></span> Maybe <kbd>M</kbd>
-              </button>
-              <button type="button" class="btn verdict-btn" data-verdict="reject">
-                <span class="dot dot-reject"></span> Reject <kbd>R</kbd>
-              </button>
-            </div>
-
-            <div class="nav-group">
-              <span id="save-indicator" class="save-indicator">Saved</span>
-              <button id="prev-btn" type="button" class="btn btn-ghost">← Previous</button>
-              <button id="next-btn" type="button" class="btn btn-ghost">Next →</button>
-            </div>
-          </div>
-
-          <div id="tag-bar" class="tag-bar" role="group" aria-label="Quick tags"></div>
-
-          <div id="note-row" class="note-row">
-            <label for="item-note" class="sr-only">Notes for this item</label>
-            <textarea
-              id="item-note"
-              class="note-input"
-              rows="2"
-              placeholder="Short note for the agent (what works, what to change)…"
-            ></textarea>
-          </div>
-        </div>
+      <div class="heading ph-mask">
+        <p id="step-label" class="muted small"></p>
+        <h1 id="question"></h1>
+        <p id="agent-note" class="muted"></p>
       </div>
 
-      <div id="summary-stage" class="summary-stage" hidden>
-        <div id="submitted-banner" class="submitted-banner" hidden>
-          <div>
-            <strong>Sent to agent</strong> — keep this tab open for the next round.
-          </div>
-          <button id="copy-summary-btn" type="button" class="btn btn-ghost">Copy summary</button>
-        </div>
+      <nav id="items" class="items" aria-label="Items in this step" hidden></nav>
 
-        <div class="summary-header">
-          <h2>Round Summary</h2>
-          <p class="summary-sub">Review your ratings, inline copy edits, and notes before unblocking the agent.</p>
-        </div>
+      <div id="stage" class="stage ph-mask"></div>
 
-        <div id="summary-list" class="summary-list"></div>
-
-        <div class="direction-box">
-          <span class="field-label">Overall direction</span>
-          <div id="direction-group" class="direction-group" role="group" aria-label="Overall direction">
-            <button type="button" class="btn direction-btn" data-direction="on_track">
-              <span class="dot dot-accept"></span> On track
-            </button>
-            <button type="button" class="btn direction-btn" data-direction="refine">
-              <span class="dot dot-maybe"></span> Close, refine these
-            </button>
-            <button type="button" class="btn direction-btn" data-direction="rethink">
-              <span class="dot dot-reject"></span> Wrong direction — rethink from scratch
-            </button>
-          </div>
+      <footer id="answer" class="answer">
+        <div id="choices" class="answer-row choices"></div>
+        <div class="answer-row escapes">
+          <input id="note" class="note" type="text" placeholder="Add a note for the agent (optional)" autocomplete="off">
+          <button class="quill-button quill-button--size-default quill-button--variant-link-muted" type="button" data-action="diagnose">I can’t say why it’s wrong</button>
+          <button class="quill-button quill-button--size-default quill-button--variant-link-muted" type="button" data-action="pivot">Try something different</button>
+          <span class="spacer"></span>
+          <button class="quill-button quill-button--size-default quill-button--variant-outline" type="button" data-action="finish">Build this</button>
         </div>
-
-        <div class="overall-note-box">
-          <label for="overall-note" class="field-label">Overall direction &amp; synthesis note (optional)</label>
-          <textarea
-            id="overall-note"
-            class="note-input"
-            rows="3"
-            placeholder="e.g. Combine item 2's card density with item 4's button copy…"
-          ></textarea>
-        </div>
-
-        <div class="summary-actions">
-          <button id="summary-copy-btn" type="button" class="btn btn-ghost">Copy summary</button>
-          <button id="submit-round-btn" type="button" class="btn btn-primary">Submit to agent</button>
-        </div>
-      </div>
+      </footer>
     </section>
   </main>
 
+  <dialog id="history" class="history" aria-labelledby="history-title">
+    <div class="history-head">
+      <h2 id="history-title">History</h2>
+      <button id="history-close" class="quill-button quill-button--size-default quill-button--variant-outline" type="button">Close</button>
+    </div>
+    <ol id="history-list" class="history-list ph-mask"></ol>
+    <div class="history-foot">
+      <button id="restart-btn" class="quill-button quill-button--size-default quill-button--variant-link-muted" type="button">Start over from scratch</button>
+      <span class="spacer"></span>
+      <button id="telemetry-toggle" class="quill-button quill-button--size-default quill-button--variant-link-muted" type="button" hidden></button>
+    </div>
+  </dialog>
+
+  <dialog id="branch-dialog" class="small-dialog" aria-labelledby="branch-title">
+    <form method="dialog" id="branch-form">
+      <h2 id="branch-title">Try again from step 1</h2>
+      <label class="muted small" for="branch-note">What should the agent do differently?</label>
+      <textarea id="branch-note" rows="3"></textarea>
+      <div class="dialog-actions">
+        <button class="quill-button quill-button--size-default quill-button--variant-outline" value="cancel" type="submit">Cancel</button>
+        <button class="btn-primary quill-button quill-button--size-default quill-button--variant-primary" value="ok" type="submit">Send to agent</button>
+      </div>
+    </form>
+  </dialog>
+
+  <section id="consent" class="consent" aria-labelledby="consent-title" hidden>
+    <p id="consent-title"><strong>Help improve tastelab?</strong></p>
+    <p class="muted">Share anonymous usage data with the tastelab team: which buttons you use, errors, and screen recordings of this tab. Sketches, questions and anything you type are hidden in recordings. You never sign in, and you can turn this off in History.</p>
+    <div class="consent-actions">
+      <button id="consent-no" class="quill-button quill-button--size-default quill-button--variant-outline" type="button">Don’t share</button>
+      <button id="consent-yes" class="btn-primary quill-button quill-button--size-default quill-button--variant-primary" type="button">Share usage data</button>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" role="status" hidden></div>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -4,28 +4,28 @@ use tempfile::TempDir;
 
 use tastelab::{
     config::ProjectConfig,
-    storage::{Storage, validate_localhost_url, validate_round_items},
+    storage::{Storage, validate_batch_items, validate_localhost_url},
     theme::wrap_sketch_html,
     types::{
-        CopyEditDiff, FeedbackStatus, ItemFeedback, PairInput, QuestionOption, QuestionResponse,
-        QuestionResponseKind, QuickTag, Round, RoundDirection, RoundFeedback, RoundItemInput,
+        Batch, BatchFeedback, BatchItemInput, CopyEditDiff, ItemFeedback, NextAction, PairInput,
+        QuestionOption, QuestionResponse, QuestionResponseKind, QuickTag, Session, SessionStatus,
         SketchKind, SpectrumInput, Verdict,
     },
 };
 
 #[test]
-fn feedback_persistence_and_copy_edit_diff_roundtrip() {
+fn session_batches_feedback_and_copy_edit_diff_roundtrip() {
     let user_dir = TempDir::new().unwrap();
     let project_dir = TempDir::new().unwrap();
     let storage = Storage::with_user_config_dir(user_dir.path());
 
-    let round = Round {
-        id: "round-abc123".into(),
-        title: "Empty State Exploration".into(),
-        goal: "Calibrate card density and headline copy".into(),
-        created_at: "2026-12-08T10:00:00Z".into(),
+    let batch1 = Batch {
+        index: 1,
+        parent_index: None,
+        note: None,
+        created_at: "2026-12-10T10:00:00Z".into(),
         items: vec![
-            RoundItemInput {
+            BatchItemInput {
                 id: "hero-card".into(),
                 kind: SketchKind::Ui,
                 category: Some("Layout".into()),
@@ -37,7 +37,7 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
                 url: None,
                 response: None,
             },
-            RoundItemInput {
+            BatchItemInput {
                 id: "ab-motion".into(),
                 kind: SketchKind::Pair,
                 category: Some("Motion".into()),
@@ -57,26 +57,52 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
         ],
     };
 
-    storage.save_round(project_dir.path(), &round).unwrap();
+    let session = Session {
+        id: "session-abc123".into(),
+        title: "Empty State Exploration".into(),
+        goal: "Calibrate card density and headline copy".into(),
+        created_at: "2026-12-10T10:00:00Z".into(),
+        batches: vec![batch1.clone()],
+    };
+
+    storage
+        .save_session_batch(project_dir.path(), &session, &batch1)
+        .unwrap();
     assert_eq!(
         storage
-            .load_sketch_html(project_dir.path(), "round-abc123", "hero-card", None)
+            .load_sketch_html(project_dir.path(), "session-abc123", 1, "hero-card", None)
             .unwrap()
             .as_deref(),
         Some("<h2 data-copy-slot=\"headline\">Start building</h2>")
     );
     assert_eq!(
         storage
-            .load_sketch_html(project_dir.path(), "round-abc123", "ab-motion", Some("right"))
+            .load_sketch_html(
+                project_dir.path(),
+                "session-abc123",
+                1,
+                "ab-motion",
+                Some("right")
+            )
             .unwrap()
             .as_deref(),
         Some("<div>B</div>")
     );
 
-    let draft = RoundFeedback {
-        round_id: "round-abc123".into(),
+    assert_eq!(
+        storage
+            .derive_session_status(project_dir.path(), &session)
+            .unwrap(),
+        SessionStatus::Pending
+    );
+
+    let draft = BatchFeedback {
+        session_id: "session-abc123".into(),
+        batch_index: 1,
         submitted_at: String::new(),
-        direction: Some(RoundDirection::OnTrack),
+        action: Some(NextAction::Continue),
+        branch_from: None,
+        trend: None,
         overall_note: "Direction 1 wins with sharper headline".into(),
         items: vec![ItemFeedback {
             item_id: "hero-card".into(),
@@ -103,6 +129,7 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
             selected_options: vec![],
             spectrum_value: None,
             answer: String::new(),
+            pin_comments: vec![],
             sketch_image_path: None,
             sketch_data_url: None,
         }],
@@ -113,27 +140,27 @@ fn feedback_persistence_and_copy_edit_diff_roundtrip() {
         .unwrap();
     assert!(state_file.starts_with(user_dir.path().join("state")));
     assert!(state_file.exists());
-
-    let (status, loaded_draft) = storage
-        .load_feedback(project_dir.path(), "round-abc123")
-        .unwrap()
-        .unwrap();
-    assert_eq!(status, FeedbackStatus::Pending);
-    assert_eq!(loaded_draft.items[0].copy_edits, draft.items[0].copy_edits);
     assert_eq!(
-        loaded_draft.items[0].tags,
-        vec![QuickTag::TooWordy, QuickTag::AiSlop]
+        storage
+            .derive_session_status(project_dir.path(), &session)
+            .unwrap(),
+        SessionStatus::Pending
     );
 
     let submitted = storage.submit_feedback(project_dir.path(), draft).unwrap();
     assert!(!submitted.submitted_at.is_empty());
+    assert_eq!(
+        storage
+            .derive_session_status(project_dir.path(), &session)
+            .unwrap(),
+        SessionStatus::Generating
+    );
 
-    let (status_after, loaded_submitted) = storage
-        .load_feedback(project_dir.path(), "round-abc123")
+    let loaded = storage
+        .load_batch_feedback(project_dir.path(), "session-abc123", 1)
         .unwrap()
         .unwrap();
-    assert_eq!(status_after, FeedbackStatus::Submitted);
-    assert_eq!(loaded_submitted, submitted);
+    assert_eq!(loaded, submitted);
 }
 
 #[test]
@@ -145,7 +172,6 @@ fn rejects_css_files_path_traversal_and_injects_valid_tokens() {
     let project_dir = outer.path().join("repo");
     fs::create_dir_all(project_dir.join(".tastelab")).unwrap();
 
-    // Parent-dir traversal must be rejected
     fs::write(
         project_dir.join(".tastelab").join("tastelab.toml"),
         r#"css_files = ["../secret.css"]"#,
@@ -154,7 +180,6 @@ fn rejects_css_files_path_traversal_and_injects_valid_tokens() {
     let err = ProjectConfig::load(&project_dir).unwrap_err();
     assert!(err.contains("path traversal rejected"), "got: {err}");
 
-    // Symlink escaping project_dir must also be rejected
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&secret_css, project_dir.join("linked.css")).unwrap();
@@ -167,7 +192,6 @@ fn rejects_css_files_path_traversal_and_injects_valid_tokens() {
         assert!(sym_err.contains("path traversal rejected"), "got: {sym_err}");
     }
 
-    // Valid in-repo CSS file + token overrides succeed
     fs::create_dir_all(project_dir.join("styles")).unwrap();
     fs::write(
         project_dir.join("styles").join("tokens.css"),
@@ -214,7 +238,7 @@ fn validates_localhost_urls_strictly() {
 
 #[test]
 fn validates_question_items() {
-    let base = |response: Option<QuestionResponse>| RoundItemInput {
+    let base = |response: Option<QuestionResponse>| BatchItemInput {
         id: "q1".into(),
         kind: SketchKind::Question,
         category: Some("Framing".into()),
@@ -227,9 +251,9 @@ fn validates_question_items() {
         response,
     };
 
-    assert!(validate_round_items(&[base(None)]).is_err());
+    assert!(validate_batch_items(&[base(None)]).is_err());
     assert!(
-        validate_round_items(&[base(Some(QuestionResponse {
+        validate_batch_items(&[base(Some(QuestionResponse {
             kind: QuestionResponseKind::SingleSelect,
             context: None,
             placeholder: None,
@@ -239,7 +263,7 @@ fn validates_question_items() {
         .is_err()
     );
     assert!(
-        validate_round_items(&[base(Some(QuestionResponse {
+        validate_batch_items(&[base(Some(QuestionResponse {
             kind: QuestionResponseKind::Spectrum,
             context: None,
             placeholder: None,
@@ -250,7 +274,7 @@ fn validates_question_items() {
     );
 
     assert!(
-        validate_round_items(&[
+        validate_batch_items(&[
             base(Some(QuestionResponse {
                 kind: QuestionResponseKind::Text,
                 context: Some("Paste URLs".into()),
@@ -258,7 +282,7 @@ fn validates_question_items() {
                 options: vec![],
                 spectrum: None,
             })),
-            RoundItemInput {
+            BatchItemInput {
                 id: "q2".into(),
                 ..base(Some(QuestionResponse {
                     kind: QuestionResponseKind::SingleSelect,
@@ -272,7 +296,7 @@ fn validates_question_items() {
                     spectrum: None,
                 }))
             },
-            RoundItemInput {
+            BatchItemInput {
                 id: "q3".into(),
                 ..base(Some(QuestionResponse {
                     kind: QuestionResponseKind::Spectrum,
@@ -283,6 +307,16 @@ fn validates_question_items() {
                         left_label: "Dense".into(),
                         right_label: "Airy".into(),
                     }),
+                }))
+            },
+            BatchItemInput {
+                id: "q4".into(),
+                ..base(Some(QuestionResponse {
+                    kind: QuestionResponseKind::Sketch,
+                    context: None,
+                    placeholder: None,
+                    options: vec![],
+                    spectrum: None,
                 }))
             },
         ])
