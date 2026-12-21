@@ -105,6 +105,8 @@ html, body { margin: 0; padding: 0; font-family: var(--font-sans); background: v
 [data-copy-slot] { transition: outline-color 120ms ease; }
 [data-copy-slot]:hover { outline: 1px dashed var(--muted-foreground); outline-offset: 2px; cursor: text; }
 [data-copy-slot]:focus { outline: 1px dashed var(--primary); outline-offset: 2px; }
+html.tastelab-pin-mode, html.tastelab-pin-mode * { cursor: crosshair !important; }
+.tastelab-pin-hover { outline: 2px solid var(--primary) !important; outline-offset: 1px !important; }
 "#,
     );
 
@@ -137,26 +139,67 @@ pub fn wrap_sketch_html(
 (() => {{
   const ITEM_ID = {item_json};
   const SIDE = {side_json};
+  let pinMode = false;
+  let hoveredEl = null;
+
+  const describeTarget = (el) => {{
+    if (!el || !el.tagName) return null;
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? '#' + el.id : '';
+    const slot = el.getAttribute && el.getAttribute('data-copy-slot');
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    let label = tag + id + (slot ? `[data-copy-slot="${{slot}}"]` : '');
+    if (txt) label += `: "${{txt}}"`;
+    return label;
+  }};
+
   window.addEventListener('message', (e) => {{
-    if (e.data && e.data.type === 'tastelab:theme') {{
+    if (!e.data) return;
+    if (e.data.type === 'tastelab:theme') {{
       document.documentElement.dataset.theme = e.data.theme === 'dark' ? 'dark' : 'light';
+    }} else if (e.data.type === 'tastelab:pin_mode') {{
+      pinMode = Boolean(e.data.enabled);
+      document.documentElement.classList.toggle('tastelab-pin-mode', pinMode);
+      if (!pinMode && hoveredEl) {{
+        hoveredEl.classList.remove('tastelab-pin-hover');
+        hoveredEl = null;
+      }}
     }}
   }});
-  const postHeight = () => {{
-    const h = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.offsetHeight);
-    parent.postMessage({{ type: 'tastelab:resize', itemId: ITEM_ID, side: SIDE, height: h }}, '*');
-  }};
+
+  document.addEventListener('mouseover', (ev) => {{
+    if (!pinMode) return;
+    if (hoveredEl) hoveredEl.classList.remove('tastelab-pin-hover');
+    hoveredEl = ev.target && ev.target.classList ? ev.target : null;
+    if (hoveredEl) hoveredEl.classList.add('tastelab-pin-hover');
+  }}, true);
+
+  document.addEventListener('click', (ev) => {{
+    if (!pinMode) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const w = Math.max(window.innerWidth || 1, 1);
+    const h = Math.max(window.innerHeight || 1, 1);
+    const xPct = Math.max(0, Math.min(100, Math.round((ev.clientX / w) * 100)));
+    const yPct = Math.max(0, Math.min(100, Math.round((ev.clientY / h) * 100)));
+    parent.postMessage({{
+      type: 'tastelab:pin_click',
+      itemId: ITEM_ID,
+      side: SIDE,
+      x_pct: xPct,
+      y_pct: yPct,
+      target: describeTarget(ev.target),
+    }}, '*');
+  }}, true);
+
   window.addEventListener('DOMContentLoaded', () => {{
-    if (document.body && typeof ResizeObserver !== 'undefined') {{
-      new ResizeObserver(postHeight).observe(document.body);
-    }}
-    postHeight();
     document.querySelectorAll('[data-copy-slot]').forEach((el) => {{
       const slotId = el.getAttribute('data-copy-slot') || '';
       if (!slotId) return;
       const before = (el.textContent || '').trim();
       const label = el.getAttribute('data-copy-label') || slotId;
       el.addEventListener('click', (ev) => {{
+        if (pinMode) return;
         ev.stopPropagation();
         el.contentEditable = 'true';
         el.focus();
@@ -170,7 +213,6 @@ pub fn wrap_sketch_html(
       }});
     }});
   }});
-  window.addEventListener('load', postHeight);
 }})();
 </script>"#
     );

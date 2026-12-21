@@ -8,7 +8,8 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    FeedbackStatus, QuestionResponseKind, Round, RoundFeedback, RoundItemInput, SketchKind,
+    Batch, BatchFeedback, BatchItemInput, NextAction, QuestionResponseKind, Session, SessionStatus,
+    SketchKind,
 };
 
 #[derive(Clone, Debug)]
@@ -49,39 +50,51 @@ impl Storage {
         digest[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub fn feedback_path(&self, project_dir: &Path, round_id: &str) -> Result<PathBuf, String> {
-        validate_safe_id(round_id)?;
+    pub fn session_dir(&self, project_dir: &Path, session_id: &str) -> Result<PathBuf, String> {
+        validate_safe_id(session_id)?;
+        Ok(project_dir.join(".tastelab").join("sessions").join(session_id))
+    }
+
+    pub fn feedback_path(
+        &self,
+        project_dir: &Path,
+        session_id: &str,
+        batch_index: usize,
+    ) -> Result<PathBuf, String> {
+        validate_safe_id(session_id)?;
         let hash = Self::project_hash(project_dir);
         Ok(self
             .user_config_dir
             .join("state")
             .join(hash)
-            .join(format!("{round_id}.feedback.json")))
+            .join(format!("{session_id}.batch-{batch_index}.feedback.json")))
     }
 
     pub fn drawing_path(
         &self,
         project_dir: &Path,
-        round_id: &str,
+        session_id: &str,
+        batch_index: usize,
         item_id: &str,
     ) -> Result<PathBuf, String> {
-        validate_safe_id(round_id)?;
+        validate_safe_id(session_id)?;
         validate_safe_id(item_id)?;
         let hash = Self::project_hash(project_dir);
         Ok(self
             .user_config_dir
             .join("state")
             .join(hash)
-            .join(format!("{round_id}.{item_id}.png")))
+            .join(format!("{session_id}.batch-{batch_index}.{item_id}.png")))
     }
 
     pub fn load_drawing(
         &self,
         project_dir: &Path,
-        round_id: &str,
+        session_id: &str,
+        batch_index: usize,
         item_id: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        let path = self.drawing_path(project_dir, round_id, item_id)?;
+        let path = self.drawing_path(project_dir, session_id, batch_index, item_id)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -90,19 +103,22 @@ impl Storage {
             .map_err(|e| format!("failed to read {}: {e}", path.display()))
     }
 
-    pub fn round_dir(&self, project_dir: &Path, round_id: &str) -> Result<PathBuf, String> {
-        validate_safe_id(round_id)?;
-        Ok(project_dir.join(".tastelab").join("rounds").join(round_id))
-    }
-
-    pub fn save_round(&self, project_dir: &Path, round: &Round) -> Result<PathBuf, String> {
-        validate_round_items(&round.items)?;
-        let dir = self.round_dir(project_dir, &round.id)?;
-        let sketches_dir = dir.join("sketches");
+    pub fn save_session_batch(
+        &self,
+        project_dir: &Path,
+        session: &Session,
+        batch: &Batch,
+    ) -> Result<PathBuf, String> {
+        validate_batch_items(&batch.items)?;
+        let dir = self.session_dir(project_dir, &session.id)?;
+        let sketches_dir = dir
+            .join("batches")
+            .join(batch.index.to_string())
+            .join("sketches");
         fs::create_dir_all(&sketches_dir)
             .map_err(|e| format!("failed to create {}: {e}", sketches_dir.display()))?;
 
-        for item in &round.items {
+        for item in &batch.items {
             match item.kind {
                 SketchKind::Ui | SketchKind::Animation => {
                     let html = item.html.as_deref().unwrap_or_default();
@@ -125,48 +141,52 @@ impl Storage {
             }
         }
 
-        let round_json_path = dir.join("round.json");
-        let serialized = serde_json::to_string_pretty(round)
-            .map_err(|e| format!("failed to serialize round: {e}"))?;
-        fs::write(&round_json_path, serialized)
-            .map_err(|e| format!("failed to write {}: {e}", round_json_path.display()))?;
+        let session_json_path = dir.join("session.json");
+        let serialized = serde_json::to_string_pretty(session)
+            .map_err(|e| format!("failed to serialize session: {e}"))?;
+        fs::write(&session_json_path, serialized)
+            .map_err(|e| format!("failed to write {}: {e}", session_json_path.display()))?;
 
-        ensure_rounds_gitignore(project_dir);
+        ensure_tastelab_gitignore(project_dir);
         Ok(dir)
     }
 
-    pub fn load_round(&self, project_dir: &Path, round_id: &str) -> Result<Option<Round>, String> {
-        let path = self.round_dir(project_dir, round_id)?.join("round.json");
+    pub fn load_session(
+        &self,
+        project_dir: &Path,
+        session_id: &str,
+    ) -> Result<Option<Session>, String> {
+        let path = self.session_dir(project_dir, session_id)?.join("session.json");
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let round: Round = serde_json::from_str(&raw)
+        let session: Session = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-        Ok(Some(round))
+        Ok(Some(session))
     }
 
-    pub fn load_latest_round(&self, project_dir: &Path) -> Result<Option<Round>, String> {
-        let rounds_root = project_dir.join(".tastelab").join("rounds");
-        if !rounds_root.exists() {
+    pub fn load_latest_session(&self, project_dir: &Path) -> Result<Option<Session>, String> {
+        let root = project_dir.join(".tastelab").join("sessions");
+        if !root.exists() {
             return Ok(None);
         }
-        let entries = fs::read_dir(&rounds_root)
-            .map_err(|e| format!("failed to read {}: {e}", rounds_root.display()))?;
-        let mut latest: Option<Round> = None;
+        let entries = fs::read_dir(&root)
+            .map_err(|e| format!("failed to read {}: {e}", root.display()))?;
+        let mut latest: Option<Session> = None;
         for entry in entries.flatten() {
-            let round_json = entry.path().join("round.json");
-            if !round_json.is_file() {
+            let session_json = entry.path().join("session.json");
+            if !session_json.is_file() {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&round_json)
-                && let Ok(round) = serde_json::from_str::<Round>(&raw)
+            if let Ok(raw) = fs::read_to_string(&session_json)
+                && let Ok(session) = serde_json::from_str::<Session>(&raw)
                 && latest
                     .as_ref()
-                    .is_none_or(|cur| round.created_at >= cur.created_at)
+                    .is_none_or(|cur| session_last_timestamp(&session) >= session_last_timestamp(cur))
             {
-                latest = Some(round);
+                latest = Some(session);
             }
         }
         Ok(latest)
@@ -175,11 +195,12 @@ impl Storage {
     pub fn load_sketch_html(
         &self,
         project_dir: &Path,
-        round_id: &str,
+        session_id: &str,
+        batch_index: usize,
         item_id: &str,
         side: Option<&str>,
     ) -> Result<Option<String>, String> {
-        validate_safe_id(round_id)?;
+        validate_safe_id(session_id)?;
         validate_safe_id(item_id)?;
         let filename = match side {
             Some("left") => format!("{item_id}-left.html"),
@@ -188,7 +209,9 @@ impl Storage {
             None => format!("{item_id}.html"),
         };
         let path = self
-            .round_dir(project_dir, round_id)?
+            .session_dir(project_dir, session_id)?
+            .join("batches")
+            .join(batch_index.to_string())
             .join("sketches")
             .join(filename);
         if !path.exists() {
@@ -202,10 +225,13 @@ impl Storage {
     pub fn save_draft_feedback(
         &self,
         project_dir: &Path,
-        mut feedback: RoundFeedback,
+        mut feedback: BatchFeedback,
     ) -> Result<PathBuf, String> {
-        if let Some((FeedbackStatus::Submitted, _)) = self.load_feedback(project_dir, &feedback.round_id)? {
-            return self.feedback_path(project_dir, &feedback.round_id);
+        if let Some(existing) =
+            self.load_batch_feedback(project_dir, &feedback.session_id, feedback.batch_index)?
+            && !existing.submitted_at.trim().is_empty()
+        {
+            return self.feedback_path(project_dir, &feedback.session_id, feedback.batch_index);
         }
         feedback.submitted_at.clear();
         self.persist_item_drawings(project_dir, &mut feedback)?;
@@ -215,10 +241,13 @@ impl Storage {
     pub fn submit_feedback(
         &self,
         project_dir: &Path,
-        mut feedback: RoundFeedback,
-    ) -> Result<RoundFeedback, String> {
+        mut feedback: BatchFeedback,
+    ) -> Result<BatchFeedback, String> {
         if feedback.submitted_at.trim().is_empty() {
             feedback.submitted_at = now_iso8601_utc();
+        }
+        if feedback.action.is_none() {
+            feedback.action = Some(NextAction::Continue);
         }
         self.persist_item_drawings(project_dir, &mut feedback)?;
         self.write_feedback_file(project_dir, &feedback)?;
@@ -228,7 +257,7 @@ impl Storage {
     fn persist_item_drawings(
         &self,
         project_dir: &Path,
-        feedback: &mut RoundFeedback,
+        feedback: &mut BatchFeedback,
     ) -> Result<(), String> {
         const MAX_PNG_BYTES: usize = 5 * 1024 * 1024;
         const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -239,7 +268,12 @@ impl Storage {
             };
             let trimmed = data_url.trim();
             if trimmed.is_empty() {
-                let path = self.drawing_path(project_dir, &feedback.round_id, &item.item_id)?;
+                let path = self.drawing_path(
+                    project_dir,
+                    &feedback.session_id,
+                    feedback.batch_index,
+                    &item.item_id,
+                )?;
                 if path.exists() {
                     let _ = fs::remove_file(&path);
                 }
@@ -266,7 +300,12 @@ impl Storage {
             if bytes.len() < PNG_MAGIC.len() || &bytes[..8] != PNG_MAGIC {
                 return Err(format!("item '{}' sketch data is not a valid PNG", item.item_id));
             }
-            let path = self.drawing_path(project_dir, &feedback.round_id, &item.item_id)?;
+            let path = self.drawing_path(
+                project_dir,
+                &feedback.session_id,
+                feedback.batch_index,
+                &item.item_id,
+            )?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -281,9 +320,9 @@ impl Storage {
     fn write_feedback_file(
         &self,
         project_dir: &Path,
-        feedback: &RoundFeedback,
+        feedback: &BatchFeedback,
     ) -> Result<PathBuf, String> {
-        let path = self.feedback_path(project_dir, &feedback.round_id)?;
+        let path = self.feedback_path(project_dir, &feedback.session_id, feedback.batch_index)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -295,25 +334,55 @@ impl Storage {
         Ok(path)
     }
 
-    pub fn load_feedback(
+    pub fn load_batch_feedback(
         &self,
         project_dir: &Path,
-        round_id: &str,
-    ) -> Result<Option<(FeedbackStatus, RoundFeedback)>, String> {
-        let path = self.feedback_path(project_dir, round_id)?;
+        session_id: &str,
+        batch_index: usize,
+    ) -> Result<Option<BatchFeedback>, String> {
+        let path = self.feedback_path(project_dir, session_id, batch_index)?;
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let fb: RoundFeedback = serde_json::from_str(&raw)
+        let fb: BatchFeedback = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-        let status = if fb.submitted_at.trim().is_empty() {
-            FeedbackStatus::Pending
-        } else {
-            FeedbackStatus::Submitted
+        Ok(Some(fb))
+    }
+
+    pub fn load_all_feedback(
+        &self,
+        project_dir: &Path,
+        session: &Session,
+    ) -> Result<Vec<BatchFeedback>, String> {
+        let mut out = Vec::new();
+        for batch in &session.batches {
+            if let Some(fb) = self.load_batch_feedback(project_dir, &session.id, batch.index)? {
+                out.push(fb);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn derive_session_status(
+        &self,
+        project_dir: &Path,
+        session: &Session,
+    ) -> Result<SessionStatus, String> {
+        let Some(latest) = session.batches.last() else {
+            return Ok(SessionStatus::Generating);
         };
-        Ok(Some((status, fb)))
+        let Some(fb) = self.load_batch_feedback(project_dir, &session.id, latest.index)? else {
+            return Ok(SessionStatus::Pending);
+        };
+        if fb.submitted_at.trim().is_empty() {
+            return Ok(SessionStatus::Pending);
+        }
+        match fb.action {
+            Some(NextAction::Finish) => Ok(SessionStatus::Finished),
+            _ => Ok(SessionStatus::Generating),
+        }
     }
 
     pub fn init_project(&self, project_dir: &Path) -> Result<PathBuf, String> {
@@ -327,15 +396,42 @@ impl Storage {
                 .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
         }
 
-        ensure_rounds_gitignore(project_dir);
+        ensure_tastelab_gitignore(project_dir);
         Ok(toml_path)
     }
 }
 
-fn ensure_rounds_gitignore(project_dir: &Path) {
+fn session_last_timestamp(session: &Session) -> &str {
+    session
+        .batches
+        .last()
+        .map(|b| b.created_at.as_str())
+        .unwrap_or(session.created_at.as_str())
+}
+
+pub fn session_lineage(session: &Session, batch_index: usize) -> Vec<usize> {
+    let mut path = Vec::new();
+    let mut cur = Some(batch_index);
+    let mut guard = 0;
+    while let Some(idx) = cur {
+        if guard > session.batches.len() {
+            break;
+        }
+        guard += 1;
+        let Some(batch) = session.batches.iter().find(|b| b.index == idx) else {
+            break;
+        };
+        path.push(batch.index);
+        cur = batch.parent_index;
+    }
+    path.reverse();
+    path
+}
+
+fn ensure_tastelab_gitignore(project_dir: &Path) {
     let gitignore = project_dir.join(".tastelab").join(".gitignore");
     if !gitignore.exists() {
-        let _ = fs::write(&gitignore, "rounds/\n");
+        let _ = fs::write(&gitignore, "sessions/\nrounds/\n");
     }
 }
 
@@ -359,11 +455,15 @@ pub fn validate_localhost_url(raw: &str) -> Result<(), String> {
         .strip_prefix("http://localhost")
         .or_else(|| raw.strip_prefix("http://127.0.0.1"))
         .ok_or_else(|| {
-            format!("url '{raw}' rejected: only http://localhost:* or http://127.0.0.1:* are allowed")
+            format!(
+                "url '{raw}' rejected: only http://localhost:* or http://127.0.0.1:* are allowed"
+            )
         })?;
 
     let after_colon = rest.strip_prefix(':').ok_or_else(|| {
-        format!("url '{raw}' rejected: explicit port required (http://localhost:* or http://127.0.0.1:*)")
+        format!(
+            "url '{raw}' rejected: explicit port required (http://localhost:* or http://127.0.0.1:*)"
+        )
     })?;
 
     let port_end = after_colon
@@ -379,10 +479,10 @@ pub fn validate_localhost_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_round_items(items: &[RoundItemInput]) -> Result<(), String> {
+pub fn validate_batch_items(items: &[BatchItemInput]) -> Result<(), String> {
     if items.is_empty() || items.len() > 12 {
         return Err(format!(
-            "round must contain between 1 and 12 items (got {})",
+            "batch must contain between 1 and 12 items (got {})",
             items.len()
         ));
     }
@@ -395,7 +495,10 @@ pub fn validate_round_items(items: &[RoundItemInput]) -> Result<(), String> {
         match item.kind {
             SketchKind::Ui | SketchKind::Animation => {
                 if item.html.as_deref().unwrap_or_default().trim().is_empty() {
-                    return Err(format!("item '{}' (ui/animation) requires non-empty 'html'", item.id));
+                    return Err(format!(
+                        "item '{}' (ui/animation) requires non-empty 'html'",
+                        item.id
+                    ));
                 }
             }
             SketchKind::Pair => {

@@ -1,8 +1,28 @@
-# TasteLab
+<p align="center"><img src="assets/logo.svg" width="96" height="96" alt=""></p>
 
-TasteLab is a local web interface and MCP server for UI, motion, and copy calibration.
+# tastelab
 
-A coding agent sends HTML sketches, copy variants, or calibration questions to TasteLab. You review each item in your browser, edit copy inline, or draw on a canvas. TasteLab returns your structured feedback to the agent before the agent writes production code.
+**Pick UI sketches before your coding agent builds them.**
+
+tastelab is a free MCP server that runs on your machine. When your coding agent has a UI decision to make, it shows you sketches in a browser tab: two layouts side by side, copy options, or a short question. You pick one, edit the wording, pin comments on the sketch or draw your own. The agent reads your answers and sends the next step. When you click Build this, it builds the version you chose in your codebase.
+
+Works with Claude Code, Codex, Cursor, OpenCode and Pi.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
+  <img src="assets/screenshot-light.png" alt="tastelab showing two pricing-page sketches side by side, each with a Pick button">
+</picture>
+
+<table>
+  <tr>
+    <td><img src="assets/screenshot-copy.png" alt="Three copy options for a welcome screen, each editable inline"></td>
+    <td><img src="assets/screenshot-question.png" alt="A 1 to 5 scale question about how dense the editor should feel"></td>
+  </tr>
+  <tr>
+    <td align="center">Edit copy options inline</td>
+    <td align="center">Answer when a sketch can't show it</td>
+  </tr>
+</table>
 
 ## Install
 
@@ -19,7 +39,7 @@ The script downloads the release archive for your platform, verifies the SHA-256
 To choose a specific version or directory, set `TASTELAB_VERSION` or `TASTELAB_INSTALL_DIR`:
 
 ```bash
-TASTELAB_VERSION=v0.1.0 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
+TASTELAB_VERSION=v0.2.0 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
 ```
 
 ### Windows
@@ -36,7 +56,7 @@ cargo install --git https://github.com/PostHog/tastelab
 
 ## Connect an MCP client
 
-When the agent calls `create_round`, TasteLab starts a local web server on `127.0.0.1:4179` and opens your browser. If port `4179` is busy, TasteLab selects the next open port. Pass `--no-open` to stop automatic browser opening.
+When the agent calls `present_batch`, tastelab starts a local web server on `127.0.0.1:4179` and opens your browser. If port `4179` is busy, tastelab selects the next open port. Pass `--no-open` to stop automatic browser opening.
 
 ### Claude Code
 
@@ -77,7 +97,7 @@ args = ["mcp"]
 
 ### OpenCode
 
-Add TasteLab to `~/.config/opencode/opencode.jsonc` or a project `opencode.json`:
+Add tastelab to `~/.config/opencode/opencode.jsonc` or a project `opencode.json`:
 
 ```json
 {
@@ -92,7 +112,7 @@ Add TasteLab to `~/.config/opencode/opencode.jsonc` or a project `opencode.json`
 
 ### Pi
 
-Add TasteLab to `~/.pi/agent/mcp.json`:
+Add tastelab to `~/.pi/agent/mcp.json`:
 
 ```json
 {
@@ -107,7 +127,7 @@ Add TasteLab to `~/.pi/agent/mcp.json`:
 
 ### Cursor
 
-Add TasteLab to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
+Add tastelab to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
 
 ```json
 {
@@ -130,53 +150,50 @@ tastelab serve --port 4179
 
 The web interface runs at `http://127.0.0.1:4179`. The Streamable HTTP MCP endpoint runs at `http://127.0.0.1:4179/mcp`. Point any Streamable HTTP MCP client to that URL.
 
-## Build UIs with TasteLab
+## Build UIs with tastelab
 
 ### Workflow
 
-1. Ask your coding agent to open a TasteLab round before it writes framework code.
-2. Review each item in your browser. Rate sketches with `A` (Accept), `M` (Maybe), or `R` (Reject), click text to edit copy inline, answer calibration questions, or draw on a sketch canvas.
-3. Open **Summary & Submit**, choose an overall direction, and click **Submit to agent**.
-4. Let the agent run another round if you selected **Wrong direction — rethink from scratch**, or implement the winning direction in your repository.
+1. Ask your coding agent to start a tastelab session before it writes framework code.
+2. Answer the first question or review the first batch in your browser. Rate sketches with `A` (Accept), `M` (Maybe), or `R` (Reject), click text to edit copy inline, or draw on a sketch canvas.
+3. Choose the next step:
+   - **Next batch →** (`continue`): Sends your answers to the agent. The browser shows **Generating next batch…** while the agent generates the next step in the same session.
+   - **Pivot direction** (`pivot`): Tells the agent to leave the current direction and send a different paradigm or calibration question.
+   - **Done — build this ✓** (`finish`): Ends the session and tells the agent to implement the winning direction in your repository.
+4. Use the step strip at the top of the page to inspect any earlier step in the session.
 
 ### Prompt examples
 
 **Explore a new page or onboarding flow**
 
 ```text
-Use TasteLab before editing any code. I need an onboarding flow for new workspaces. Start with 2 calibration questions (references and information density) plus 3 structurally different layout directions, not small variations of one card.
+Use tastelab before editing any code. Start an open-ended session for our workspace onboarding flow. Begin with 2 calibration questions (references and information density), then generate the next steps based on my answers until I click Done.
 ```
 
 **Sketch a layout yourself**
 
 ```text
-Before you generate UI variants, open a TasteLab round with a sketch canvas so I can draw the layout I picture for the settings page. Ask 1 question about tone too.
+Start a tastelab session with a sketch canvas so I can draw the layout I picture for the settings page. Use my drawing to generate 3 visual directions in Step 2.
 ```
 
 **Compare component states or animations**
 
 ```text
-Use TasteLab to show 4 animation options for the command palette entrance and 1 side-by-side pair comparing compact vs spacious result rows. Wait for my feedback, then build the winner in React.
+Start a tastelab session with 3 animation options for the command palette entrance and 1 side-by-side pair comparing compact vs spacious result rows. Refine based on my feedback until I click Done, then build the winner in React.
 ```
 
 **Tighten UI copy**
 
 ```text
-Open a TasteLab round for the empty state on the billing page. Include 3 copy variants (direct, technical, friendly) and 2 UI sketches with data-copy-slot attributes so I can edit the headline and button text inline.
-```
-
-**Escape a bad direction**
-
-```text
-None of the last round felt right. Open a short TasteLab round with a text question for product references, a sketch canvas, and 2 concepts that drop the wizard layout completely.
+Start a tastelab session for the empty state on the billing page. Begin with 3 copy variants (direct, technical, friendly) and 2 UI sketches with data-copy-slot attributes so I can edit the headline and button text inline.
 ```
 
 ## MCP tools
 
-TasteLab exposes two MCP tools:
+tastelab exposes two MCP tools:
 
-- `create_round`: Creates a calibration round with 1 to 12 items, opens or updates the browser tab, and waits until you click **Submit to agent**. Returns verdicts, tags, notes, copy diffs, question answers, and PNG images of user sketches.
-- `get_feedback`: Reads the latest draft or submitted feedback for a `round_id` without blocking. Use this tool if a client timeout interrupts `create_round`.
+- `present_batch`: Starts a new session (omit `session_id`) or appends the next batch of 1 to 12 items to an existing `session_id`. Opens or updates the browser tab and waits until you click **Next batch →**, **Pivot direction**, or **Done — build this ✓**. Returns `action` (`continue`, `pivot`, or `finish`), verdicts, notes, copy diffs, question answers, and PNG images of user sketches.
+- `get_session`: Reads a session's status (`pending`, `generating`, or `finished`) and all batch feedback without blocking. Use this tool if a client timeout interrupts `present_batch`.
 
 ## Supported item kinds
 
@@ -188,7 +205,7 @@ TasteLab exposes two MCP tools:
   - `text`: Freeform writing for references, URLs, or notes.
   - `single_select` and `multi_select`: Custom option cards with an optional text input.
   - `spectrum`: A 1 to 5 scale between two poles.
-  - `sketch`: A drawing canvas with image paste and upload support. TasteLab saves the drawing as a PNG and returns the image directly in the MCP tool result.
+  - `sketch`: A drawing canvas with image paste and upload support. tastelab saves the drawing as a PNG and returns the image directly in the MCP tool result.
 
 ## Project styling (optional)
 
@@ -198,14 +215,14 @@ Run `tastelab init` in any repository to create `.tastelab/tastelab.toml`:
 tastelab init
 ```
 
-Use `.tastelab/tastelab.toml` to declare CSS custom properties (`[tokens.light]` and `[tokens.dark]`), local CSS files (`css_files`), and font URLs (`font_urls`). TasteLab injects these tokens into every sketch iframe. TasteLab rejects any `css_files` path that resolves outside the project directory.
+Use `.tastelab/tastelab.toml` to declare CSS custom properties (`[tokens.light]` and `[tokens.dark]`), local CSS files (`css_files`), and font URLs (`font_urls`). tastelab injects these tokens into every sketch iframe. tastelab rejects any `css_files` path that resolves outside the project directory.
 
 ## Security model
 
-- TasteLab binds to `127.0.0.1` only.
+- tastelab binds to `127.0.0.1` only.
 - Sketch iframes use `sandbox="allow-scripts"` without `allow-same-origin`. Sketch JavaScript cannot read local REST endpoints.
 - `url` items allow `http://localhost:<port>` and `http://127.0.0.1:<port>` only.
-- TasteLab canonicalizes each `css_files` path and rejects paths outside the project root.
+- tastelab canonicalizes each `css_files` path and rejects paths outside the project root.
 
 ## Release a new version
 

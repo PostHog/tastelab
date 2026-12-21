@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     mcp::TasteLabMcp,
     storage::Storage,
-    types::RoundFeedback,
+    types::{BatchFeedback, NextAction},
 };
 
 #[derive(RustEmbed)]
@@ -39,15 +39,23 @@ pub struct WebAssets;
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum SseEvent {
-    RoundCreated { round_id: String, title: String },
-    RoundSubmitted { round_id: String },
+    BatchCreated {
+        session_id: String,
+        batch_index: usize,
+        title: String,
+    },
+    BatchSubmitted {
+        session_id: String,
+        batch_index: usize,
+        action: Option<NextAction>,
+    },
 }
 
 impl SseEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
-            Self::RoundCreated { .. } => "round_created",
-            Self::RoundSubmitted { .. } => "round_submitted",
+            Self::BatchCreated { .. } => "batch_created",
+            Self::BatchSubmitted { .. } => "batch_submitted",
         }
     }
 }
@@ -55,9 +63,9 @@ impl SseEvent {
 pub struct AppState {
     pub storage: Storage,
     pub default_project_dir: RwLock<PathBuf>,
-    pub round_projects: RwLock<HashMap<String, PathBuf>>,
-    pub latest_round_id: RwLock<Option<String>>,
-    pub waiters: Mutex<HashMap<String, oneshot::Sender<RoundFeedback>>>,
+    pub session_projects: RwLock<HashMap<String, PathBuf>>,
+    pub latest_session_id: RwLock<Option<String>>,
+    pub waiters: Mutex<HashMap<String, oneshot::Sender<BatchFeedback>>>,
     pub events_tx: broadcast::Sender<SseEvent>,
     pub sse_clients: Arc<AtomicUsize>,
     pub shutdown: CancellationToken,
@@ -76,8 +84,8 @@ impl AppState {
         Arc::new(Self {
             storage,
             default_project_dir: RwLock::new(project_dir),
-            round_projects: RwLock::new(HashMap::new()),
-            latest_round_id: RwLock::new(None),
+            session_projects: RwLock::new(HashMap::new()),
+            latest_session_id: RwLock::new(None),
             waiters: Mutex::new(HashMap::new()),
             events_tx,
             sse_clients: Arc::new(AtomicUsize::new(0)),
@@ -111,42 +119,42 @@ impl AppState {
             .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
-    pub fn project_for_round(&self, round_id: &str) -> PathBuf {
-        if let Ok(map) = self.round_projects.read()
-            && let Some(dir) = map.get(round_id)
+    pub fn project_for_session(&self, session_id: &str) -> PathBuf {
+        if let Ok(map) = self.session_projects.read()
+            && let Some(dir) = map.get(session_id)
         {
             return dir.clone();
         }
         self.active_project()
     }
 
-    pub fn register_round(
+    pub fn register_batch(
         &self,
-        round_id: String,
+        session_id: String,
         project_dir: PathBuf,
-        tx: oneshot::Sender<RoundFeedback>,
+        tx: oneshot::Sender<BatchFeedback>,
     ) {
         self.set_active_project(project_dir.clone());
-        if let Ok(mut map) = self.round_projects.write() {
-            map.insert(round_id.clone(), project_dir);
+        if let Ok(mut map) = self.session_projects.write() {
+            map.insert(session_id.clone(), project_dir);
         }
-        if let Ok(mut latest) = self.latest_round_id.write() {
-            *latest = Some(round_id.clone());
+        if let Ok(mut latest) = self.latest_session_id.write() {
+            *latest = Some(session_id.clone());
         }
         if let Ok(mut waiters) = self.waiters.lock() {
-            waiters.insert(round_id, tx);
+            waiters.insert(session_id, tx);
         }
     }
 
-    pub fn remove_waiter(&self, round_id: &str) {
+    pub fn remove_waiter(&self, session_id: &str) {
         if let Ok(mut waiters) = self.waiters.lock() {
-            waiters.remove(round_id);
+            waiters.remove(session_id);
         }
     }
 
-    pub fn complete_waiter(&self, round_id: &str, feedback: RoundFeedback) {
+    pub fn complete_waiter(&self, session_id: &str, feedback: BatchFeedback) {
         if let Ok(mut waiters) = self.waiters.lock()
-            && let Some(tx) = waiters.remove(round_id)
+            && let Some(tx) = waiters.remove(session_id)
         {
             let _ = tx.send(feedback);
         }
@@ -180,24 +188,30 @@ pub fn build_router(state: Arc<AppState>, mount_http_mcp: bool) -> Router {
         .route("/", get(routes::index_handler))
         .route("/app.js", get(routes::app_js_handler))
         .route("/styles.css", get(routes::styles_css_handler))
+        .route("/quill.css", get(routes::quill_css_handler))
         .route("/api/events", get(routes::sse_handler))
-        .route("/api/rounds/latest", get(routes::latest_round_handler))
-        .route("/api/rounds/{id}", get(routes::get_round_handler))
+        .route("/api/sessions/latest", get(routes::latest_session_handler))
+        .route("/api/sessions/{id}", get(routes::get_session_handler))
         .route(
-            "/api/rounds/{id}/sketches/{item_id}",
+            "/api/sessions/{id}/batches/{batch_index}/sketches/{item_id}",
             get(routes::get_sketch_handler),
         )
         .route(
-            "/api/rounds/{id}/drawings/{item_id}",
+            "/api/sessions/{id}/batches/{batch_index}/drawings/{item_id}",
             get(routes::get_drawing_handler),
         )
         .route(
-            "/api/rounds/{id}/feedback",
+            "/api/sessions/{id}/batches/{batch_index}/feedback",
             post(routes::save_feedback_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
-            "/api/rounds/{id}/submit",
-            post(routes::submit_round_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            "/api/sessions/{id}/batches/{batch_index}/submit",
+            post(routes::submit_batch_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/sessions/{id}/branch", post(routes::branch_session_handler))
+        .route(
+            "/api/telemetry",
+            get(routes::get_telemetry_handler).post(routes::set_telemetry_handler),
         )
         .with_state(state.clone());
 

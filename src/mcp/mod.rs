@@ -25,18 +25,29 @@ use uuid::Uuid;
 use crate::{
     config::ProjectConfig,
     server::{AppState, SseEvent},
-    storage::now_iso8601_utc,
-    types::{CreateRoundStatus, FeedbackStatus, Round, RoundFeedback, RoundItemInput},
+    storage::{now_iso8601_utc, session_lineage},
+    types::{
+        Batch, BatchFeedback, BatchItemInput, NextAction, PresentBatchStatus, Session,
+        SessionStatus, Trend,
+    },
 };
 
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
 const KEEPALIVE_SECS: u64 = 15;
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct CreateRoundInput {
-    pub title: String,
-    pub goal: String,
-    pub items: Vec<RoundItemInput>,
+pub struct PresentBatchInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub parent_index: Option<usize>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub items: Vec<BatchItemInput>,
     #[serde(default)]
     pub project_dir: Option<String>,
     #[serde(default)]
@@ -44,25 +55,35 @@ pub struct CreateRoundInput {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct CreateRoundOutput {
-    pub round_id: String,
+pub struct PresentBatchOutput {
+    pub session_id: String,
+    pub batch_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_index: Option<usize>,
+    pub active_lineage: Vec<usize>,
     pub url: String,
-    pub status: CreateRoundStatus,
-    pub feedback: Option<RoundFeedback>,
+    pub status: PresentBatchStatus,
+    pub action: Option<NextAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_from: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step_hint: Option<String>,
+    pub feedback: Option<BatchFeedback>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct GetFeedbackInput {
-    pub round_id: String,
+pub struct GetSessionInput {
+    pub session_id: String,
     #[serde(default)]
     pub project_dir: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
-pub struct GetFeedbackOutput {
-    pub round_id: String,
-    pub status: FeedbackStatus,
-    pub feedback: Option<RoundFeedback>,
+pub struct GetSessionOutput {
+    pub session_id: String,
+    pub status: SessionStatus,
+    pub latest_batch_index: usize,
+    pub feedbacks: Vec<BatchFeedback>,
 }
 
 #[derive(Clone)]
@@ -149,7 +170,7 @@ fn percent_decode(input: &str) -> String {
 
 fn tool_result_with_sketches<T: Serialize>(
     payload: &T,
-    feedback: Option<&RoundFeedback>,
+    feedback: Option<&BatchFeedback>,
 ) -> Result<CallToolResult, ErrorData> {
     let value = serde_json::to_value(payload)
         .map_err(|e| ErrorData::internal_error(format!("failed to serialize output: {e}"), None))?;
@@ -163,8 +184,8 @@ fn tool_result_with_sketches<T: Serialize>(
             if let Ok(bytes) = std::fs::read(path) {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 result.content.push(ContentBlock::text(format!(
-                    "User sketch for item '{}' ({path}):",
-                    item.item_id
+                    "User sketch for item '{}' (step {}, {path}):",
+                    item.item_id, fb.batch_index
                 )));
                 result.content.push(ContentBlock::image(b64, "image/png"));
             }
@@ -177,47 +198,130 @@ fn tool_result_with_sketches<T: Serialize>(
 #[tool_router]
 impl TasteLabMcp {
     #[tool(
-        description = "Create an interactive browser calibration round with 1..12 items (HTML/CSS/JS sketches, copy variants, pairs, localhost URLs, or calibration questions with text/select/spectrum/sketch responses), and wait until the user submits structured feedback."
+        description = "Start an open-ended calibration session (omit session_id) or push the next batch of 1..12 items into an existing session_id. Blocks until the human clicks Next batch (continue), Pivot direction (pivot), or Done — build this (finish)."
     )]
-    pub async fn create_round(
+    pub async fn present_batch(
         &self,
-        Parameters(input): Parameters<CreateRoundInput>,
+        Parameters(input): Parameters<PresentBatchInput>,
         meta: RequestMetaObject,
         peer: Peer<RoleServer>,
         request_ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
-        let project_dir = self
-            .resolve_project_dir(input.project_dir.as_deref(), &peer)
-            .await;
+        let project_dir = if let Some(sid) = input.session_id.as_deref() {
+            if input.project_dir.is_some() {
+                self.resolve_project_dir(input.project_dir.as_deref(), &peer)
+                    .await
+            } else {
+                self.state.project_for_session(sid)
+            }
+        } else {
+            self.resolve_project_dir(input.project_dir.as_deref(), &peer)
+                .await
+        };
 
         ProjectConfig::load(&project_dir)
             .map_err(|e| ErrorData::invalid_params(e, None))?;
 
-        let short_uuid = Uuid::new_v4().simple().to_string();
-        let round_id = format!("round-{}", &short_uuid[..10]);
-        let round = Round {
-            id: round_id.clone(),
-            title: input.title.clone(),
-            goal: input.goal,
-            created_at: now_iso8601_utc(),
+        let now = now_iso8601_utc();
+        let mut session = if let Some(sid) = input.session_id.as_deref() {
+            self.state
+                .storage
+                .load_session(&project_dir, sid)
+                .map_err(|e| ErrorData::invalid_params(e, None))?
+                .ok_or_else(|| ErrorData::invalid_params(format!("session '{sid}' not found"), None))?
+        } else {
+            let title = input
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "'title' is required when starting a new session (no session_id)",
+                        None,
+                    )
+                })?
+                .to_string();
+            let goal = input
+                .goal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "'goal' is required when starting a new session (no session_id)",
+                        None,
+                    )
+                })?
+                .to_string();
+            let short_uuid = Uuid::new_v4().simple().to_string();
+            Session {
+                id: format!("session-{}", &short_uuid[..10]),
+                title,
+                goal,
+                created_at: now.clone(),
+                batches: Vec::new(),
+            }
+        };
+
+        let batch_index = session.batches.len() + 1;
+        let parent_index = if batch_index == 1 {
+            None
+        } else if let Some(explicit_parent) = input.parent_index {
+            if explicit_parent == 0 {
+                None
+            } else if session.batches.iter().any(|b| b.index == explicit_parent) {
+                Some(explicit_parent)
+            } else {
+                return Err(ErrorData::invalid_params(
+                    format!("parent_index {explicit_parent} does not exist in session"),
+                    None,
+                ));
+            }
+        } else if let Some(prev) = session.batches.last() {
+            match self
+                .state
+                .storage
+                .load_batch_feedback(&project_dir, &session.id, prev.index)
+                .ok()
+                .flatten()
+            {
+                Some(fb) if fb.action == Some(NextAction::Branch) => fb.branch_from,
+                _ => Some(prev.index),
+            }
+        } else {
+            None
+        };
+
+        let batch = Batch {
+            index: batch_index,
+            parent_index,
+            note: input.note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            created_at: now,
             items: input.items,
         };
+        session.batches.push(batch.clone());
 
         self.state
             .storage
-            .save_round(&project_dir, &round)
+            .save_session_batch(&project_dir, &session, &batch)
             .map_err(|e| ErrorData::invalid_params(e, None))?;
 
+        let session_id = session.id.clone();
         let (tx, mut rx) = oneshot::channel();
         self.state
-            .register_round(round_id.clone(), project_dir, tx);
+            .register_batch(session_id.clone(), project_dir, tx);
 
-        let url = format!("{}/?round={}", self.state.base_url(), round_id);
-        eprintln!("[tastelab] Round '{title}' ready: {url}", title = input.title);
+        let url = format!("{}/?session={}", self.state.base_url(), session_id);
+        eprintln!(
+            "[tastelab] Session '{}' step {} ready: {url}",
+            session.title, batch_index
+        );
 
-        let _ = self.state.events_tx.send(SseEvent::RoundCreated {
-            round_id: round_id.clone(),
-            title: input.title,
+        let _ = self.state.events_tx.send(SseEvent::BatchCreated {
+            session_id: session_id.clone(),
+            batch_index,
+            title: session.title.clone(),
         });
 
         if !self.state.no_open && self.state.sse_clients.load(Ordering::Relaxed) == 0 {
@@ -241,28 +345,28 @@ impl TasteLabMcp {
             tokio::select! {
                 res = &mut rx => {
                     match res {
-                        Ok(fb) => break (CreateRoundStatus::Submitted, Some(fb)),
-                        Err(_) => break (CreateRoundStatus::Cancelled, None),
+                        Ok(fb) => break (PresentBatchStatus::Submitted, Some(fb)),
+                        Err(_) => break (PresentBatchStatus::Cancelled, None),
                     }
                 }
                 _ = self.state.shutdown.cancelled() => {
-                    self.state.remove_waiter(&round_id);
-                    break (CreateRoundStatus::Cancelled, None);
+                    self.state.remove_waiter(&session_id);
+                    break (PresentBatchStatus::Cancelled, None);
                 }
                 _ = request_ct.cancelled() => {
-                    self.state.remove_waiter(&round_id);
-                    break (CreateRoundStatus::Cancelled, None);
+                    self.state.remove_waiter(&session_id);
+                    break (PresentBatchStatus::Cancelled, None);
                 }
                 _ = &mut timeout_sleep => {
-                    self.state.remove_waiter(&round_id);
-                    break (CreateRoundStatus::TimedOut, None);
+                    self.state.remove_waiter(&session_id);
+                    break (PresentBatchStatus::TimedOut, None);
                 }
                 _ = keepalive.tick() => {
                     tick_count += 1;
                     if let Some(token) = &progress_token {
                         let elapsed = (tick_count * KEEPALIVE_SECS) as f64;
                         let mut param = ProgressNotificationParam::new(token.clone(), elapsed)
-                            .with_message(format!("Waiting for human review at {url}"));
+                            .with_message(format!("Waiting for human input on step {batch_index} at {url}"));
                         if timeout_secs > 0 {
                             param = param.with_total(timeout_secs as f64);
                         }
@@ -272,47 +376,107 @@ impl TasteLabMcp {
             }
         };
 
-        let output = CreateRoundOutput {
-            round_id,
+        let action = feedback.as_ref().and_then(|f| f.action);
+        let branch_from = feedback.as_ref().and_then(|f| f.branch_from);
+        let active_lineage = match (action, branch_from) {
+            (Some(NextAction::Branch), Some(cp)) => session_lineage(&session, cp),
+            (Some(NextAction::Branch), None) => Vec::new(),
+            _ => session_lineage(&session, batch_index),
+        };
+        let next_step_hint = match action {
+            Some(NextAction::Continue) => Some(
+                "Immediately call present_batch with the same session_id, applying the user's notes, pin_comments, and copy_edits."
+                    .into(),
+            ),
+            Some(NextAction::Pivot) => Some(
+                "Leave the current local minimum. Drop high-fidelity polish and zoom out: send rough, low-fidelity structural wireframes (simple monochrome boxes, zero polish) exploring a completely different layout or interaction paradigm, or ask a high-level reference/sketch question."
+                    .into(),
+            ),
+            Some(NextAction::Branch) => Some(match branch_from {
+                Some(cp) => format!(
+                    "The user rolled back to checkpoint Step {cp} (active_lineage: {active_lineage:?}) to try a different branch. Ignore abandoned steps after Step {cp} and immediately call present_batch with session_id and parent_index: {cp}."
+                ),
+                None => "The user clicked Start over to begin a brand-new direction from scratch. Ignore earlier branches and immediately call present_batch with session_id and parent_index: 0 (new root branch).".into(),
+            }),
+            Some(NextAction::Diagnose) => Some(
+                "The user dislikes this step but cannot say why. Do not guess a fix. Immediately call present_batch with 3-5 kind:\"pair\" items built from the current step, each varying exactly ONE dimension in two opposite directions (layout/structure, density, color, typography, motion, copy tone, concept). Name the dimension in each title. A pick shows which way that dimension should move; Neither means that dimension is not the problem."
+                    .into(),
+            ),
+            Some(NextAction::Finish) => Some(
+                "The user is happy with this direction. Exit the TasteLab loop and implement it in the repository."
+                    .into(),
+            ),
+            None => None,
+        };
+        let trend_hint = match feedback.as_ref().and_then(|f| f.trend) {
+            Some(Trend::Warmer) => Some("Compared to the previous step, the user says this one is WARMER (closer): keep moving in the same direction."),
+            Some(Trend::Colder) => Some("Compared to the previous step, the user says this one is COLDER (further): undo the last change and try a different move."),
+            Some(Trend::Same) => Some("Compared to the previous step, the user sees no real difference: make a bolder change."),
+            None => None,
+        };
+        let next_step_hint = match (next_step_hint, trend_hint) {
+            (Some(h), Some(t)) => Some(format!("{t} {h}")),
+            (h, _) => h,
+        };
+        let output = PresentBatchOutput {
+            session_id,
+            batch_index,
+            parent_index,
+            active_lineage,
             url,
             status,
+            action,
+            branch_from,
+            next_step_hint,
             feedback,
         };
         tool_result_with_sketches(&output, output.feedback.as_ref())
     }
 
     #[tool(
-        description = "Read the latest draft or submitted feedback for a round_id without blocking (useful if create_round timed out or reconnected)."
+        description = "Read a session's status and all batch feedback without blocking (useful if present_batch timed out or reconnected)."
     )]
-    pub async fn get_feedback(
+    pub async fn get_session(
         &self,
-        Parameters(input): Parameters<GetFeedbackInput>,
+        Parameters(input): Parameters<GetSessionInput>,
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let project_dir = if input.project_dir.is_some() {
             self.resolve_project_dir(input.project_dir.as_deref(), &peer)
                 .await
         } else {
-            self.state.project_for_round(&input.round_id)
+            self.state.project_for_session(&input.session_id)
         };
 
-        let loaded = self
+        let session = self
             .state
             .storage
-            .load_feedback(&project_dir, &input.round_id)
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
+            .load_session(&project_dir, &input.session_id)
+            .map_err(|e| ErrorData::invalid_params(e, None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("session '{}' not found", input.session_id), None)
+            })?;
 
-        let (status, feedback) = match loaded {
-            Some((st, fb)) => (st, Some(fb)),
-            None => (FeedbackStatus::Pending, None),
-        };
+        let status = self
+            .state
+            .storage
+            .derive_session_status(&project_dir, &session)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        let feedbacks = self
+            .state
+            .storage
+            .load_all_feedback(&project_dir, &session)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        let latest_batch_index = session.batches.last().map(|b| b.index).unwrap_or(0);
+        let latest_fb = feedbacks.last().cloned();
 
-        let output = GetFeedbackOutput {
-            round_id: input.round_id,
+        let output = GetSessionOutput {
+            session_id: input.session_id,
             status,
-            feedback,
+            latest_batch_index,
+            feedbacks,
         };
-        tool_result_with_sketches(&output, output.feedback.as_ref())
+        tool_result_with_sketches(&output, latest_fb.as_ref())
     }
 }
 

@@ -71,10 +71,20 @@ pub struct QuestionResponse {
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum RoundDirection {
-    OnTrack,
-    Refine,
-    Rethink,
+pub enum NextAction {
+    Continue,
+    Pivot,
+    Branch,
+    Diagnose,
+    Finish,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Trend {
+    Warmer,
+    Same,
+    Colder,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -100,7 +110,7 @@ pub struct PairInput {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
-pub struct RoundItemInput {
+pub struct BatchItemInput {
     pub id: String,
     pub kind: SketchKind,
     #[serde(default)]
@@ -120,12 +130,23 @@ pub struct RoundItemInput {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
-pub struct Round {
+pub struct Batch {
+    pub index: usize,
+    #[serde(default)]
+    pub parent_index: Option<usize>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub created_at: String,
+    pub items: Vec<BatchItemInput>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct Session {
     pub id: String,
     pub title: String,
     pub goal: String,
     pub created_at: String,
-    pub items: Vec<RoundItemInput>,
+    pub batches: Vec<Batch>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -136,6 +157,17 @@ pub struct CopyEditDiff {
     pub label: String,
     pub before: String,
     pub after: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct PinComment {
+    pub x_pct: u8,
+    pub y_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub comment: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -152,6 +184,8 @@ pub struct ItemFeedback {
     #[serde(default)]
     pub copy_edits: Vec<CopyEditDiff>,
     #[serde(default)]
+    pub pin_comments: Vec<PinComment>,
+    #[serde(default)]
     pub selected_options: Vec<String>,
     #[serde(default)]
     pub spectrum_value: Option<u8>,
@@ -164,12 +198,17 @@ pub struct ItemFeedback {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
-pub struct RoundFeedback {
-    pub round_id: String,
+pub struct BatchFeedback {
+    pub session_id: String,
+    pub batch_index: usize,
     #[serde(default)]
     pub submitted_at: String,
     #[serde(default)]
-    pub direction: Option<RoundDirection>,
+    pub action: Option<NextAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_from: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend: Option<Trend>,
     #[serde(default)]
     pub overall_note: String,
     #[serde(default)]
@@ -178,14 +217,15 @@ pub struct RoundFeedback {
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum FeedbackStatus {
+pub enum SessionStatus {
     Pending,
-    Submitted,
+    Generating,
+    Finished,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CreateRoundStatus {
+pub enum PresentBatchStatus {
     Submitted,
     TimedOut,
     Cancelled,
