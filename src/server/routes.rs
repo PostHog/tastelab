@@ -362,6 +362,21 @@ fn telemetry_response() -> TelemetryResponse {
     }
 }
 
+#[derive(Serialize)]
+pub struct VersionResponse {
+    current: &'static str,
+    /// A newer release tag, or null when up to date, offline or opted out.
+    latest: Option<String>,
+}
+
+pub async fn version_handler() -> Json<VersionResponse> {
+    let latest = tokio::task::spawn_blocking(crate::update::newer_release)
+        .await
+        .ok()
+        .flatten();
+    Json(VersionResponse { current: crate::update::CURRENT, latest })
+}
+
 pub async fn get_telemetry_handler() -> Json<TelemetryResponse> {
     Json(telemetry_response())
 }

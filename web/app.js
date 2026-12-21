@@ -121,6 +121,16 @@
   let stepShownAt = 0;
   let lastTrackedStep = null;
 
+  fetch('/api/version')
+    .then((r) => r.json())
+    .then((v) => {
+      if (!v.latest) return;
+      const note = $('update-note');
+      note.append(`tastelab ${v.latest} is out. Run `, el('code', { text: 'tastelab update' }));
+      note.hidden = false;
+    })
+    .catch(() => {});
+
   const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
   const theme = () => (darkQuery.matches ? 'dark' : 'light');
 

@@ -5,3 +5,4 @@ pub mod storage;
 pub mod telemetry;
 pub mod theme;
 pub mod types;
+pub mod update;
