@@ -2,14 +2,27 @@
 
 # tastelab
 
-tastelab is a local web interface and MCP server for UI, motion, and copy calibration.
+**Pick UI sketches before your coding agent builds them.**
 
-A coding agent sends HTML sketches, copy variants, or calibration questions to tastelab. You review each item in your browser, edit copy inline, or draw on a canvas. tastelab returns your structured feedback to the agent before the agent writes production code.
+tastelab is a free MCP server that runs on your machine. When your coding agent has a UI decision to make, it shows you sketches in a browser tab: two layouts side by side, copy options, or a short question. You pick one, edit the wording, pin comments on the sketch or draw your own. The agent reads your answers and sends the next step. When you click Build this, it builds the version you chose in your codebase.
+
+Works with Claude Code, Codex, Cursor, OpenCode and Pi.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
   <img src="assets/screenshot-light.png" alt="tastelab showing two pricing-page sketches side by side, each with a Pick button">
 </picture>
+
+<table>
+  <tr>
+    <td><img src="assets/screenshot-copy.png" alt="Three copy options for a welcome screen, each editable inline"></td>
+    <td><img src="assets/screenshot-question.png" alt="A 1 to 5 scale question about how dense the editor should feel"></td>
+  </tr>
+  <tr>
+    <td align="center">Edit copy options inline</td>
+    <td align="center">Answer when a sketch can't show it</td>
+  </tr>
+</table>
 
 ## Install
 
@@ -26,7 +39,7 @@ The script downloads the release archive for your platform, verifies the SHA-256
 To choose a specific version or directory, set `TASTELAB_VERSION` or `TASTELAB_INSTALL_DIR`:
 
 ```bash
-TASTELAB_VERSION=v0.1.0 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
+TASTELAB_VERSION=v0.2.0 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
 ```
 
 ### Windows
