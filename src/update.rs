@@ -113,6 +113,14 @@ pub fn run_update() -> Result<(), String> {
             exe.display()
         ));
     }
+    match fetch_latest_tag() {
+        Some(tag) if !is_newer(&tag, CURRENT) => {
+            eprintln!("[tastelab] already up to date ({CURRENT})");
+            return Ok(());
+        }
+        None => return Err("could not reach GitHub to find the latest release".into()),
+        Some(_) => {}
+    }
     let script = format!("curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh | sh");
     let status = Command::new("sh")
         .arg("-c")
@@ -124,7 +132,7 @@ pub fn run_update() -> Result<(), String> {
         return Err("the installer failed; nothing was changed".into());
     }
     let new = Command::new(&exe).arg("--version").output().ok();
-    let v = new.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let v = new.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("tastelab ").to_string());
     eprintln!("[tastelab] updated: {} -> {}", CURRENT, v.unwrap_or_default());
     eprintln!("[tastelab] restart your agent so it starts the new version");
     Ok(())
