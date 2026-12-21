@@ -48,6 +48,8 @@ kbd {
   font-size: var(--text-ui);
 }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.update-note { color: var(--muted-foreground); white-space: nowrap; }
+.update-note code { font: var(--text-xs) var(--font-mono); padding: 1px 4px; background: var(--muted); border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--foreground); }
 .session-title, .step-num { color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 main { flex: 1; min-height: 0; display: flex; }

@@ -189,6 +189,7 @@ pub fn build_router(state: Arc<AppState>, mount_http_mcp: bool) -> Router {
         .route("/app.js", get(routes::app_js_handler))
         .route("/styles.css", get(routes::styles_css_handler))
         .route("/quill.css", get(routes::quill_css_handler))
+        .route("/api/version", get(routes::version_handler))
         .route("/api/events", get(routes::sse_handler))
         .route("/api/sessions/latest", get(routes::latest_session_handler))
         .route("/api/sessions/{id}", get(routes::get_session_handler))

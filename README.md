@@ -39,7 +39,7 @@ The script downloads the release archive for your platform, verifies the SHA-256
 To choose a specific version or directory, set `TASTELAB_VERSION` or `TASTELAB_INSTALL_DIR`:
 
 ```bash
-TASTELAB_VERSION=v0.2.0 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
+TASTELAB_VERSION=v0.2.1 TASTELAB_INSTALL_DIR=/usr/local/bin sh install.sh
 ```
 
 ### Windows
@@ -53,6 +53,16 @@ Install with Cargo:
 ```bash
 cargo install --git https://github.com/PostHog/tastelab
 ```
+
+### Update
+
+```sh
+tastelab update
+```
+
+This re-runs the installer into the folder tastelab is installed in, then checks the download's SHA-256. Restart your agent afterwards so it starts the new version. On Windows, download the latest zip from the [releases page](https://github.com/PostHog/tastelab/releases/latest).
+
+tastelab checks GitHub for a newer release at most once a day. When there is one, the browser tab and your agent's log say so. The check sends nothing about you or your projects. Set `TASTELAB_NO_UPDATE_CHECK=1` to turn it off; `DO_NOT_TRACK=1` turns it off too.
 
 ## Connect an MCP client
 

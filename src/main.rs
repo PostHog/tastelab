@@ -42,6 +42,8 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
+    /// Update tastelab to the latest release
+    Update,
     /// Scaffold starter .tastelab/tastelab.toml
     Init {
         #[arg(long)]
@@ -59,6 +61,18 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    if !matches!(cli.command, Commands::Update | Commands::Init { .. }) {
+        // Off the hot path: never delays the MCP handshake.
+        std::thread::spawn(|| {
+            if let Some(tag) = tastelab::update::newer_release() {
+                eprintln!(
+                    "[tastelab] {tag} is available (you have {}); {}",
+                    tastelab::update::CURRENT,
+                    tastelab::update::UPDATE_HINT
+                );
+            }
+        });
+    }
     let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
 
     match cli.command {
@@ -69,6 +83,7 @@ async fn run() -> Result<(), String> {
             eprintln!("[tastelab] Initialized: {}", toml_path.display());
             Ok(())
         }
+        Commands::Update => tastelab::update::run_update(),
         Commands::Mcp {
             port,
             strict_port,
