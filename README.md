@@ -4,7 +4,7 @@
 
 **Pick UI sketches before your coding agent builds them.**
 
-<a href="https://www.producthunt.com/products/tastelab-2/reviews/new?utm_source=badge-product_review&utm_medium=badge&utm_source=badge-tastelab&#0045;2" target="_blank"><img src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1434243&theme=neutral" alt="tastelab - Pick&#0032;UI&#0032;sketches&#0032;before&#0032;your&#0032;coding&#0032;agent&#0032;builds&#0032;them | Product Hunt" style="width: 250px; height: 54px;" width="250" height="54" /></a>
+<a href="https://www.producthunt.com/products/tastelab-2?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-tastelab-2" target="_blank" rel="noopener noreferrer"><img alt="tastelab - Pick UI sketches before your coding agent builds them | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1375252&amp;theme=light&amp;t=1797943051035"></a>
 
 tastelab is a free MCP server that runs on your machine. When your coding agent has a UI decision to make, it shows you sketches in a browser tab: two layouts side by side, copy options, or a short question. You pick one, edit the wording, pin comments on the sketch or draw your own. The agent reads your answers and sends the next step. When you click Build this, it builds the version you chose in your codebase.
 
