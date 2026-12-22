@@ -69,6 +69,7 @@ pub async fn sse_handler(
         item
     });
 
+    let combined = combined.take_until(state.shutdown.clone().cancelled_owned());
     Sse::new(combined).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
